@@ -1,0 +1,164 @@
+# psd2ui
+
+PSD → exact assets + layer spec → requirement mapping → Flexbox/Grid layout → React TSX + SCSS (`px2res`), checked against Photoshop's own render at every step.
+
+```mermaid
+flowchart LR
+  PSD --> E[extract<br/>spec.json · spec.md · reference.png]
+  E --> A[assets<br/>auto cut plan · Photoshop render<br/>assets/ · manifest.json per unit]
+  REQ[REQUIREMENT.md] --> MP[map<br/>units ↔ screens · dynamic fields<br/>lists · split layers]
+  A --> MP
+  MP -- split --> A
+  MP --> L[layout<br/>elements + reference + requirement<br/>→ HTML/CSS flex/grid]
+  L --> V[verify<br/>Chrome screenshot · pixel diff · text check]
+  V -- FIX.md / diff --> L
+  V --> R[react<br/>pages · Modal&lt;Name&gt;.tsx · show*() calls · API TODOs]
+  R --> I[install<br/>public/images · src/pages · components/Modal · _modal.scss]
+```
+
+The two judgement steps (**map**, **layout**) are done by whoever runs the CLI:
+
+- **Agent mode (default, no API key):** Claude Code / Codex / omp runs the CLI and *is* the model. The CLI
+  writes `MAPPING_TASK.md` / `layout/TASK.md`; the agent writes the answer; `--check` validates/renders it and
+  writes `layout/FIX.md` for the next round.
+- **API mode:** add `--model provider:model-id` for unattended runs (CI, batch of PSDs).
+
+## Setup
+
+macOS, [uv](https://docs.astral.sh/uv/), Google Chrome, Adobe Photoshop (for pixel-exact renders).
+
+```bash
+cd ~/Desktop/DEF && uv sync            # once
+uv run --project ~/Desktop/DEF psd2ui --help   # from any directory
+```
+
+On the first Photoshop render macOS asks whether the terminal may control Photoshop: allow it
+(System Settings › Privacy & Security › Automation). No plugin or MCP is needed: the PSD is
+driven through `osascript` + ExtendScript, opened (or duplicated if you already have it open) and
+closed without saving.
+
+API mode only — model chosen with `--model provider:model-id`:
+
+| provider | key | notes |
+|---|---|---|
+| `anthropic:<id>` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` optional |
+| `gemini:<id>` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` | |
+| `openai:<id>` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` for any OpenAI-compatible gateway |
+
+## Usage
+
+Agent mode (from the React project root, `REQUIREMENT.md` from the create-requirement skill picked up automatically):
+
+```bash
+psd2ui extract DESIGN.psd --out design/event
+psd2ui assets  DESIGN.psd --out design/event --prefix event_ [--format webp]
+psd2ui map     design/event                 # -> MAPPING_TASK.md; agent writes design/event/mapping.json
+psd2ui map     design/event --check         # validate; if it lists split layers:
+psd2ui assets  DESIGN.psd --out design/event --prefix event_   # re-cut with the split
+psd2ui layout  design/event --project .     # -> <unit>/layout/TASK.md; agent writes layout/llm/round_0.md
+psd2ui layout  design/event --project . --check [--unit NAME]  # render + diff -> FIX.md; repeat with round_1.md…
+psd2ui react   design/event                 # component names from mapping.json (or --name unit=Name)
+psd2ui install design/event --project . [--force]
+psd2ui verify  --ref design/event/<unit>/reference.png --url http://localhost:5173/ --spec design/event/spec.json
+```
+
+`psd2ui run DESIGN.psd --out design/event --project .` does extract + assets and stops at the first task file.
+
+API mode, everything in one go:
+
+```bash
+psd2ui run DESIGN.psd --out design/event --model gemini:<id> --project . --prefix event_ [--refine 2] [--install]
+```
+
+## Requirement mapping (`mapping.json`)
+
+| key | effect |
+|---|---|
+| `units.<unit>.component` / `route` / `role` / `trigger` | React component name, route, popup/tab trigger; `role` `modal` / `alert` (+ `alert_type`) → see Popups |
+| `elements.<unit>.<id>.field` | dynamic text/image → `data-field` in the layout, `{/* TODO: replace with API: field */}` in TSX |
+| `lists.<unit>[].elements` | instances of one repeated item → identical items in a `data-list` container, TODO in TSX |
+| `split` (`{"id": layer, "name": "reward"}`) | a layer merged into bigger art becomes its own image on the next `assets` |
+| `questions` | design ↔ requirement gaps, printed by `map --check` |
+
+## Output (`--out`)
+
+```
+spec.json                      every screen's layer tree (ids, bounds, text styles, effects → CSS)
+assets/                        exported images (.png/.webp, background .jpg), .svg shapes
+<unit>/reference.png           target image (screen: Photoshop render; state: the group alone on black)
+<unit>/spec.md                 readable layer outline (screens only) + sections/ zoom crops
+<unit>/manifest.json           cut plan: background / image / svg / box / text / group tree, exact boxes
+mapping.json / MAPPING_TASK.md requirement ↔ design mapping (agent task + answer)
+<unit>/layout/TASK.md, FIX.md  agent mode: what to write next
+<unit>/layout/index.html       runnable preview (layout.html/.css = canonical, input.json = model input)
+<unit>/layout/verify_r<n>/     report.md, compare.png, diff.png, regions/ per refinement round
+react/pages/<Component>/       index.tsx + Style.module.scss (screens, tabs, pages)
+react/modals/Modal<Name>.tsx   content popups on the project's <Modal>
+react/alerts/<unit>.md         notification popups: the showSuccess/showError/showConfirm call to paste
+react/modal_scss/<unit>.scss   popup styles, merged into src/styles/base/_modal.scss by `install`
+```
+
+A unit is one screen (artboard or canvas) or one hidden group covering ≥ 5% of the screen (popup,
+other tab/page), built on its own.
+
+## Popups
+
+Popups never become pages; they use the project's own building blocks:
+
+| `role` | built with | styles |
+|---|---|---|
+| `modal` (rules, history, missions, reward lists…) | `src/components/Modal/Modal<Name>.tsx` wrapping `<Modal>` (react-modal), opened by a `modal<Name>Status` store flag | `src/styles/base/_modal.scss` |
+| `alert` (claim success, error, login required, confirm…) | `showSuccess` / `showError` / `showConfirm` from `src/lib/alert.ts` (sweetalert2) | `src/styles/base/_modal.scss` |
+
+The layout task for a popup unit prescribes the exact DOM those components render (`.ReactModal__Content` /
+`.swal2-popup.popup-alert` skeleton), plain global classes scoped under `.modal-<name>` / `.popup-<name>`.
+With `--project`, the preview loads the project's compiled `_modal.scss` and `sweetalert2.css` underneath, so it
+matches the app. `install` writes each popup's styles as a `// psd2ui:<unit> begin … end` block in `_modal.scss`
+(replaced on re-install, never duplicated) and copies `Modal<Name>.tsx` into `src/components/Modal/`.
+
+## Cut rules (`assets`)
+
+1. Bottom visible layers covering ≥ 50% of the screen → one background.
+2. Designer prefixes force one image: `bg_ btn_ icon_ img_ art_ item_ title_ decor_ logo_`
+   (text hidden; `title_` keeps it baked in).
+3. Group without visible text → one image.
+4. Group with text → text becomes HTML; other children are clustered: overlapping siblings merge into one
+   image unless an HTML text lies between them in the stacking order.
+5. Text with effects CSS cannot reproduce (bevel, satin, inner glow/shadow, pattern) or rotated → baked image.
+6. Lone rectangle / rounded-rectangle shape → CSS box; lone plain vector shape → SVG.
+7. Clipping masks go with their base; adjustment layers above an asset are kept so colours match.
+8. `mapping.json` `split` layers → their own image, even inside a text-less group (dynamic items in artwork).
+
+## Animation
+
+The PSD is static, so motion comes from a fixed preset set (`psd2ui/motion.py`):
+
+| kind | presets |
+|---|---|
+| idle (loop) | `float` `bob` `sway` `pulse` `heartbeat` `twinkle` `spin` `glow` `shine` |
+| enter (once) | `fade-in` `fade-up` `zoom-in` `slide-left` `slide-right` `pop` |
+| hover/press | `hover-lift` `hover-scale` `hover-bright` `press` |
+
+- Plan: `mapping.json` `animations` (`{"<id>": {"preset", "trigger", "delay"}}`; group ids are `g<psd id>`).
+  Requirement-named effects first, otherwise role defaults (CTA pulse/heartbeat + shine, decor float/twinkle,
+  enter fade-up/pop with stagger, buttons hover/press). Things baked into a merged image need a `split` to move.
+- Layout: animated elements carry `data-anim`; keyframes are copied unchanged, use no px, and stay local to
+  the SCSS module in React (hashed by CSS modules).
+- Verify-safe: loops start at the designed pose, entrances end at it, so `verify` (loops at t=0, entrances
+  finished) still diffs against the PSD. `layout --check` reports animated elements whose animation is
+  missing; `--check --motion` records `verify_r<n>/motion.gif` + a 6-frame `motion.png`.
+- `--no-motion` on `layout` produces a static layout.
+
+Text styles are exact from the PSD engine data (size × transform, leading, tracking, caps, colour
+including group Color Overlays; drop shadow / stroke / glow / gradient overlay → CSS). With `--project`,
+font families/weights come from the project's `@font-face` rules and preview uses the same font files.
+
+## Accuracy notes
+
+- `--renderer photoshop` (default when installed) is pixel-exact. `--renderer psd-tools` works without
+  Photoshop but misrenders some effects/adjustments (≈11% of pixels differed on a real event PSD).
+- The composite saved inside a PSD can be stale; `extract` uses Photoshop's live render and says when they differ.
+- Blend-mode layers (screen, linear dodge…) exported over transparency cannot match; they are merged
+  with what is under them when that is part of the same asset.
+- Verification pixel mismatch includes anti-aliasing on text edges; the text table (size, colour,
+  family, dx/dy vs the PSD ink box) is the precise signal.

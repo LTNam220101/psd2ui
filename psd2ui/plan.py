@@ -1,0 +1,506 @@
+"""Stage 2 — assets: scan the layer tree, decide what becomes an image / SVG / CSS box / HTML text,
+render every image with the chosen backend and write one manifest per unit.
+
+A "unit" is something the layout stage builds as one component:
+  - each screen (artboard or canvas)
+  - each hidden group covering >= 5% of the screen (popup / alternate state), built on its own
+
+Cut rules (deterministic; steer them with layer-name prefixes or mapping.json "split"):
+  1. Bottom-most visible layers covering >= 50% of the screen -> one background image (bg).
+  2. A layer/group named with a designer prefix (bg_, btn_, icon_, img_, art_, item_, title_,
+     decor_, logo_) -> exactly one image, text hidden (title_ keeps its text baked in).
+  3. A group without visible text -> one image (icons, artwork, decorations).
+  4. A group with text -> split: its text layers become HTML text, its other children are
+     clustered: overlapping siblings merge into one image unless an HTML text sits between them
+     in the stacking order and overlaps.
+  5. Text whose effects CSS cannot reproduce (bevel, satin, inner glow/shadow, pattern) or that
+     is rotated -> baked into an image with its text.
+  6. A lone rectangle / rounded rectangle shape without complex effects -> CSS box.
+     A lone plain vector shape (solid fill/stroke, no effects) -> SVG.
+  7. Layers listed in <out>/mapping.json "split" -> their own image, even inside a text-less group.
+  Clipping masks travel with their base; adjustment layers above an asset are kept so its
+  colours match the design.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from PIL import Image
+
+from . import psd as P
+from . import render
+
+PREFIXES = ("bg_", "btn_", "icon_", "img_", "art_", "item_", "title_", "decor_", "logo_")
+CSS_TEXT_EFFECTS = {"DropShadow", "Stroke", "OuterGlow", "ColorOverlay", "GradientOverlay"}
+GARBAGE = re.compile(
+    r"^(\d|[0-9a-f]{8,})|^(layer|group|shape|rectangle|rect|ellipse|vector_smart_object|vector|path|polygon|"
+    r"line|image|img|untitled|huaban|deepix|smart_object|frame|copy|artboard|nhom|lop)(_\d+)*$"
+    r"|^(huaban|deepix|vector_smart_object)_")
+
+
+def clean_name(name: str) -> str | None:
+    s = P.slugify(name)
+    s = re.sub(r"(_copy(_\d+)?)+$", "", s)
+    s = re.sub(r"_\d+$", "", s) if re.search(r"[a-z]{3,}_\d+$", s) else s
+    return None if not s or GARBAGE.search(s) else s
+
+
+def area(b) -> int:
+    return max(0, b[2] - b[0]) * max(0, b[3] - b[1])
+
+
+def inter(a, b) -> int:
+    return area((max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])))
+
+
+
+def siblings(layer) -> list:
+    return list(layer.parent)  # bottom -> top
+
+
+def lineage(layer) -> list:
+    """layer and its ancestors up to (excluding) the document root."""
+    out = [layer]
+    p = layer.parent
+    while p is not None and getattr(p, "parent", None) is not None:
+        out.append(p)
+        p = p.parent
+    return out
+
+
+class Planner:
+    def __init__(self, psd, spec: dict, psd_path: Path, fmt: str, prefix: str = "",
+                 split: dict[int, str | None] | None = None):
+        self.psd, self.spec, self.psd_path, self.fmt, self.prefix = psd, spec, psd_path, fmt, prefix
+        # mapping.json "split": layer id -> asset base name (None = "item"); each becomes its own image
+        self.split = split or {}
+        self.g_angle = P.global_angle(psd)
+        self.idx = P.index_layers(psd)
+        self.screens = {s.slug: s for s in P.screens(psd, psd_path.stem)}
+        self.used_names: set[str] = set()
+        self.z = 0
+
+    def contains_split(self, group) -> bool:
+        return bool(self.split) and any(d.layer_id in self.split for d in group.descendants())
+
+    # ---------- helpers
+    def unique(self, base: str) -> str:
+        base = base or "img"
+        name, n = base, 2
+        while name in self.used_names:
+            name = f"{base}_{n}"
+            n += 1
+        self.used_names.add(name)
+        return name
+
+    def asset_name(self, base: str) -> str:
+        return self.unique(self.prefix + (base or "img"))
+
+    def vis(self, layer, forced: set[int]) -> bool:
+        return layer.visible or layer.layer_id in forced
+
+    def visible_texts(self, layer, forced) -> list:
+        out = []
+
+        def rec(l):
+            if not self.vis(l, forced):
+                return
+            if l.kind == "type":
+                out.append(l)
+            if l.is_group():
+                for c in l:
+                    rec(c)
+        rec(layer)
+        return out
+
+    def text_css_ok(self, layer) -> bool:
+        fx = P.effects(layer, self.g_angle, is_text=True)
+        if any(e["type"] not in CSS_TEXT_EFFECTS for e in fx):
+            return False
+        try:
+            info = P.text_info(layer, self.g_angle)
+        except Exception:
+            return False
+        return abs(info.get("rotation_deg", 0)) < 0.5
+
+    def render_job(self, members: list, forced: set[int], hide_text: bool, transparent: bool = True) -> dict:
+        path_ids, hide, keep = set(), set(), set()
+        for m in members:
+            for n in lineage(m):
+                path_ids.add(n.layer_id)
+        for m in members:
+            sib = siblings(m)
+            i = sib.index(m)
+            if m.clipping:
+                j = i - 1
+                while j >= 0 and sib[j].clipping:
+                    j -= 1
+                if j >= 0:
+                    keep.add(sib[j].layer_id)
+            for above in sib[i + 1:]:
+                if not above.clipping:
+                    break
+                keep.add(above.layer_id)
+        for m in members:
+            for n in lineage(m):
+                s = siblings(n)
+                for above in s[s.index(n) + 1:]:
+                    if above.kind in P.ADJUSTMENT_KINDS and not above.clipping and above.visible:
+                        keep.add(above.layer_id)
+                for sib in s:
+                    if sib.layer_id not in path_ids and sib.layer_id not in keep:
+                        hide.add(sib.layer_id)
+        if hide_text:
+            for m in members:
+                if m.kind != "type":
+                    hide.update(t.layer_id for t in self.visible_texts(m, forced))
+        # keep-layers are only exempt from hiding: they keep their own visibility from the PSD
+        return {"hide": sorted(hide - path_ids - keep), "show": sorted(path_ids), "transparent": transparent}
+
+    def box_css(self, layer) -> dict | None:
+        """CSS for a lone rectangle / rounded-rectangle shape, or None."""
+        if layer.kind != "shape":
+            return None
+        orig = [type(o).__name__ for o in (getattr(layer, "origination", None) or [])]
+        if not orig or orig[0] not in ("Rectangle", "RoundedRectangle"):
+            return None
+        fx = P.effects(layer, self.g_angle, is_text=False)
+        if any(e["type"] != "DropShadow" for e in fx):
+            return None
+        from psd_tools.constants import Tag
+        css: dict = {}
+        stroke = getattr(layer, "stroke", None)
+        fill_on = stroke.fill_enabled if stroke is not None else True
+        if fill_on:
+            soco = layer.tagged_blocks.get_data(Tag.SOLID_COLOR_SHEET_SETTING)
+            if soco is None:
+                return None
+            css["background"] = P.rgb_hex(soco.get(b"Clr "))
+        if stroke is not None and stroke.enabled:
+            col = P.rgb_hex(stroke.content.get(b"Clr ")) if hasattr(stroke.content, "get") else None
+            if col is None:
+                return None
+            css["border"] = f"{float(stroke.line_width):g}px solid {col}"
+        radii = getattr(layer.origination[0], "radii", None)
+        if radii:
+            r = [round(P.num(radii.get(k, 0)), 1) for k in (b"topLeft", b"topRight", b"bottomRight", b"bottomLeft")]
+            css["border-radius"] = f"{r[0]:g}px" if len(set(r)) == 1 else " ".join(f"{v:g}px" for v in r)
+        if layer.opacity < 255:
+            css["opacity"] = round(layer.opacity / 255, 2)
+        shadows = []
+        for e in fx:
+            c = e.get("css") or ""
+            if c.startswith("filter: drop-shadow("):
+                shadows.append(c[len("filter: drop-shadow("):-1])
+        if shadows:
+            css["box-shadow"] = ", ".join(shadows)
+        return css
+
+    def text_node(self, layer, scr: P.Screen, overlay: str | None) -> dict:
+        info = P.text_info(layer, self.g_angle, overlay)
+        m = info["main"]
+        fx = P.effects(layer, self.g_angle, is_text=True)
+        css = {
+            "font-family": m["family"], "font-weight": m["weight"],
+            "font-size": f"{m['size']:.2f}px", "line-height": f"{m['line_height']:.2f}px",
+            "color": info["effective_color"], "text-align": info["align"],
+        }
+        if m["italic"] or m["faux_italic"]:
+            css["font-style"] = "italic"
+        if m["letter_spacing_em"]:
+            css["letter-spacing"] = f"{m['letter_spacing_em']}em"
+        if m["uppercase"]:
+            css["text-transform"] = "uppercase"
+        if m["small_caps"]:
+            css["font-variant"] = "small-caps"
+        shadows = []
+        for e in fx:
+            c = e.get("css") or ""
+            if c.startswith("text-shadow: "):
+                shadows.append(c[len("text-shadow: "):])
+            elif e["type"] == "Stroke" and c:
+                w, rest = c.split(";")[0].replace("-webkit-text-stroke: ", "").split(" ", 1)
+                css["-webkit-text-stroke"] = f"{w} {rest}"
+                css["paint-order"] = "stroke fill"
+            elif e["type"] == "GradientOverlay" and e.get("gradient"):
+                css["background"] = e["gradient"]
+                css["-webkit-background-clip"] = "text"
+                css["color"] = "transparent"
+        if shadows:
+            css["text-shadow"] = ", ".join(shadows)
+        if layer.opacity < 255:
+            css["opacity"] = round(layer.opacity / 255, 2)
+        x0, y0, x1, y1 = self.bbox_of(layer)
+        node = {"type": "text", "id": f"t{layer.layer_id}", "psd": layer.layer_id, "z": self.next_z(),
+                "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0], "content": info["content"],
+                "font_postscript": m["font"], "css": css}
+        if info.get("runs"):
+            node["runs"] = [{"text": r["text"], "font_postscript": r["font"], "size": r["size"],
+                             "color": r["color"], "weight": r["weight"]} for r in info["runs"]]
+        return node
+
+    def next_z(self) -> int:
+        self.z += 1
+        return self.z
+
+    def bbox_of(self, layer) -> tuple[int, int, int, int]:
+        """Visible bounds: own content limited by its layer mask, groups = union of visible-flagged,
+        non-clipped children (clipped layers never paint outside their base). Unlike psd-tools' group
+        bbox this does not depend on ancestors being visible (needed inside hidden states)."""
+        if not layer.is_group():
+            b = layer.bbox
+        else:
+            bs = [self.bbox_of(c) for c in layer
+                  if c.visible and not c.clipping and c.kind not in P.ADJUSTMENT_KINDS]
+            bs = [b for b in bs if b[2] > b[0] and b[3] > b[1]]
+            if not bs:
+                return (0, 0, 0, 0)
+            b = (min(x[0] for x in bs), min(x[1] for x in bs), max(x[2] for x in bs), max(x[3] for x in bs))
+        m = layer.mask if layer.has_mask() else None
+        if m is not None and not m.disabled and m.background_color == 0 and m.width and m.height:
+            b = (max(b[0], m.left), max(b[1], m.top), min(b[2], m.right), min(b[3], m.bottom))
+        return b
+
+    def first_text(self, group, forced) -> str | None:
+        """Slug of the group's first visible text: names its images ('CỘT MỐC' tab -> cot_moc)."""
+        for t in self.visible_texts(group, forced):
+            try:
+                name = clean_name(P.text_info(t, self.g_angle)["content"][:40])
+            except Exception:
+                continue
+            if name:
+                return name
+        return None
+
+    # ---------- planning
+    def plan_children(self, children: list, scr: P.Screen, forced: set[int], unit: dict, overlay: str | None,
+                      parent_name: str | None, allow_bg: bool, parent_text: str | None = None) -> list[dict]:
+        """children bottom -> top. Returns ordered node list (bottom -> top)."""
+        S = (scr.x, scr.y, scr.x + scr.w, scr.y + scr.h)
+        items = []  # each: {"kind": "vis"|"text"|"group"|"bake", "layers": [...], "bbox": ...}
+        for c in children:
+            if c.kind in P.ADJUSTMENT_KINDS:
+                continue
+            bb = self.bbox_of(c)
+            if not self.vis(c, forced):
+                if c.is_group() and inter(bb, S) >= 0.05 * scr.w * scr.h:
+                    unit["states"].append(c)
+                elif c.is_group() or area(bb):
+                    unit["hidden_skipped"].append({"psd": c.layer_id, "name": c.name})
+                continue
+            if c.clipping:
+                if items and items[-1]["kind"] == "text":
+                    items[-1]["kind"] = "bake"  # texture clipped onto text: CSS cannot do it
+                continue  # clipped layers render together with their base
+            pref = next((p for p in PREFIXES if c.name.lower().startswith(p)), None)
+            if pref:
+                items.append({"kind": "vis", "layers": [c], "forced_name": P.slugify(c.name),
+                              "keep_text": pref == "title_", "bbox": bb, "solo": True})
+            elif c.layer_id in self.split:
+                items.append({"kind": "vis", "layers": [c], "bbox": bb, "solo": True,
+                              "forced_name": P.slugify(self.split[c.layer_id] or "item")})
+            elif c.kind == "type":
+                items.append({"kind": "text" if self.text_css_ok(c) else "bake", "layers": [c], "bbox": bb})
+            elif c.is_group() and (self.visible_texts(c, forced) or self.contains_split(c)):
+                items.append({"kind": "group", "layers": [c], "bbox": bb})
+            elif area(bb) and inter(bb, S):
+                items.append({"kind": "vis", "layers": [c], "bbox": bb})
+
+        nodes = []
+        if allow_bg:
+            while items and items[0]["kind"] == "vis" and inter(items[0]["bbox"], S) >= 0.5 * scr.w * scr.h \
+                    and not items[0].get("solo"):
+                unit["background"].append(items.pop(0)["layers"][0])
+
+        # cluster overlapping visual items (transitively) unless an HTML text/group between them overlaps
+        def blocked(cl, it, pos):
+            return any(b["kind"] in ("text", "group") and inter(b["bbox"], it["bbox"]) for b in items[cl["last"] + 1:pos])
+
+        clusters: list[dict] = []
+        for pos, it in enumerate(items):
+            if it["kind"] not in ("vis", "bake") or it.get("solo"):
+                continue
+            hits = [cl for cl in clusters if inter(cl["bbox"], it["bbox"]) and not blocked(cl, it, pos)]
+            merged = {"items": [], "bbox": it["bbox"], "first": pos, "last": pos}
+            for cl in hits:
+                clusters.remove(cl)
+                merged["items"] += cl["items"]
+                merged["first"] = min(merged["first"], cl["first"])
+            merged["items"] = sorted(merged["items"] + [it], key=items.index)
+            bbs = [i["bbox"] for i in merged["items"]]
+            merged["bbox"] = (min(b[0] for b in bbs), min(b[1] for b in bbs), max(b[2] for b in bbs), max(b[3] for b in bbs))
+            clusters.append(merged)
+        for pos, it in enumerate(items):
+            if it.get("solo"):
+                clusters.append({"items": [it], "bbox": it["bbox"], "first": pos, "last": pos, "solo": True})
+        cluster_at = {cl["first"]: cl for cl in clusters}
+        clustered = {id(i) for cl in clusters for i in cl["items"]}
+
+        for pos, it in enumerate(items):
+            if pos in cluster_at:
+                nodes.append(self.image_node(cluster_at[pos], scr, forced, unit, parent_name, parent_text))
+            elif id(it) in clustered:
+                continue
+            elif it["kind"] == "text":
+                nodes.append(self.text_node(it["layers"][0], scr, overlay))
+            elif it["kind"] == "group":
+                g = it["layers"][0]
+                own = next((e["color"] for e in P.effects(g, self.g_angle, False)
+                            if e["type"] == "ColorOverlay" and e.get("color")), None)
+                kids = self.plan_children(list(g), scr, forced, unit, own or overlay,
+                                          clean_name(g.name) or parent_name, False, self.first_text(g, forced))
+                x0, y0, x1, y1 = self.bbox_of(g)
+                nodes.append({"type": "group", "id": f"g{g.layer_id}", "psd": g.layer_id, "name": g.name,
+                              "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0], "children": kids})
+        return nodes
+
+    def image_node(self, cl: dict, scr, forced, unit, parent_name, group_text) -> dict:
+        layers = [i["layers"][0] for i in cl["items"]]
+        bake = any(i["kind"] == "bake" for i in cl["items"]) or any(i.get("keep_text") for i in cl["items"])
+        if cl["items"][0].get("forced_name"):
+            base = cl["items"][0]["forced_name"]
+        elif len(layers) == 1 and clean_name(layers[0].name):
+            base = clean_name(layers[0].name)
+        else:
+            base = group_text or parent_name or "art"
+        node = {"z": self.next_z(), "psd": [l.layer_id for l in layers], "name": ", ".join(l.name for l in layers)}
+        if len(layers) == 1 and not bake:
+            css = self.box_css(layers[0])
+            if css is not None:
+                x0, y0, x1, y1 = self.bbox_of(layers[0])
+                return {"type": "box", "id": f"b{layers[0].layer_id}", **node,
+                        "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0], "css": css}
+            svg = render.shape_svg(layers[0], self.psd.width, self.psd.height)
+            if svg is not None:
+                name = self.asset_name(base)
+                x0, y0, x1, y1 = self.bbox_of(layers[0])
+                unit["svgs"].append((f"{name}.svg", svg))
+                return {"type": "svg", "id": name, **node, "file": f"assets/{name}.svg",
+                        "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0]}
+        name = self.asset_name(base)
+        job = self.render_job(layers, forced, hide_text=not bake)
+        unit["jobs"].append({"node": name, "file": f"assets/{name}.{self.fmt}", "trim": True, **job})
+        return {"type": "image", "id": name, **node, "file": f"assets/{name}.{self.fmt}", "box": None,
+                "text_baked": bake}
+
+    def plan_unit(self, slug: str, kind: str, scr: P.Screen, children: list, forced: set[int],
+                  root=None) -> dict:
+        unit = {"unit": slug, "kind": kind, "screen": scr.slug, "size": [scr.w, scr.h], "jobs": [], "svgs": [],
+                "background": [], "states": [], "hidden_skipped": []}
+        tree = self.plan_children(children, scr, forced, unit, None, clean_name(root.name) if root else None,
+                                  allow_bg=kind == "screen", parent_text=self.first_text(root, forced) if root else None)
+        if unit["background"]:
+            bg_ext = "jpg" if self.fmt == "png" else self.fmt
+            name = self.asset_name("bg" if kind == "screen" else f"{slug}_bg")
+            job = self.render_job(unit["background"], forced, hide_text=True, transparent=False)
+            unit["jobs"].insert(0, {"node": name, "file": f"assets/{name}.{bg_ext}", "trim": False, **job})
+            tree.insert(0, {"type": "background", "id": name, "z": 0, "psd": [l.layer_id for l in unit["background"]],
+                            "file": f"assets/{name}.{bg_ext}", "box": [0, 0, scr.w, scr.h]})
+        unit["tree"] = tree
+        return unit
+
+
+def walk_nodes(nodes):
+    for n in nodes:
+        yield n
+        yield from walk_nodes(n.get("children", []))
+
+
+def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "png", prefix: str = "",
+        log=print) -> list[dict]:
+    mp = out / "mapping.json"
+    split: dict[int, str | None] = {}
+    for s in (json.loads(mp.read_text(encoding="utf-8")).get("split", []) if mp.exists() else []):
+        if isinstance(s, dict):
+            split[int(s["id"])] = s.get("name")
+        else:
+            split[int(s)] = None
+    if split:
+        log(f"plan: {len(split)} layer(s) split out per mapping.json")
+    pl = Planner(psd, spec, psd_path, fmt, prefix, split)
+    units: list[dict] = []
+    queue = []
+    for s in spec["screens"]:
+        scr = pl.screens[s["slug"]]
+        roots = list(psd) if scr.layer_id is None else list(pl.idx[scr.layer_id])
+        queue.append((s["slug"], "screen", scr, roots, set(), None))
+    while queue:
+        slug, kind, scr, children, forced, root = queue.pop(0)
+        unit = pl.plan_unit(slug, kind, scr, children, forced, root)
+        unit["reference"] = str(out / scr.slug / "reference.png") if kind == "screen" else str(out / slug / "reference.png")
+        units.append(unit)
+        for g in unit["states"]:
+            if len([u for u in units if u["kind"] == "state"]) + len([q for q in queue if q[1] == "state"]) >= 20:
+                break
+            sslug = pl.unique(f"{scr.slug}__{clean_name(g.name) or 'state'}")
+            f = forced | {l.layer_id for l in lineage(g)}
+            queue.append((sslug, "state", scr, list(g), f, g))
+            unit.setdefault("state_units", []).append(sslug)
+            # reference for the state: the group alone, with its text, on the screen
+            job = pl.render_job([g], f, hide_text=False)
+            unit["jobs"].append({"node": f"__ref__{sslug}", "file": str(out / sslug / "reference.png"),
+                                 "trim": False, "reference_for": sslug, **job})
+        unit["states"] = [g.layer_id for g in unit["states"]]
+        unit["background"] = [l.layer_id for l in unit["background"]]
+
+    all_jobs = [(u, j) for u in units for j in u["jobs"]]
+    log(f"plan: {len(units)} unit(s), {len(all_jobs)} render job(s), renderer={renderer}")
+    if (out / "assets").is_dir():  # re-cut: drop images of the previous plan
+        for f in (out / "assets").iterdir():
+            if f.is_file():
+                f.unlink()
+    images = render.render(renderer, psd_path, psd, [j for _, j in all_jobs])
+    by_node = {}
+    for (u, j), im in zip(all_jobs, images):
+        scr = pl.screens[u["screen"]]
+        if isinstance(im, str):
+            by_node[j["node"]] = {"error": im}
+            log(f"FAIL {j['file']}: {im}")
+            continue
+        im = im.crop((scr.x, scr.y, scr.x + scr.w, scr.y + scr.h))
+        x, y = 0, 0
+        if j["trim"]:
+            bbox = im.getchannel("A").getbbox()
+            if bbox is None:
+                by_node[j["node"]] = {"error": "render is fully transparent"}
+                log(f"FAIL {j['file']}: render is fully transparent")
+                continue
+            im = im.crop(bbox)
+            x, y = bbox[0], bbox[1]
+        if "reference_for" in j:
+            dest = Path(j["file"])
+            flat = Image.new("RGBA", im.size, (0, 0, 0, 255))
+            flat.alpha_composite(im)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            flat.convert("RGB").save(dest)
+            continue
+        warns = render.save_image(im, out / j["file"])
+        if renderer == "psd-tools":
+            warns.append("rendered by psd-tools (approximate: some effects/adjustments are not reproduced)")
+        by_node[j["node"]] = {"box": [x, y, im.width, im.height], "warnings": warns}
+
+    for u in units:
+        for fname, svg in u.pop("svgs"):
+            (out / "assets").mkdir(parents=True, exist_ok=True)
+            (out / "assets" / fname).write_text(svg, encoding="utf-8")
+        for n in walk_nodes(u["tree"]):
+            if n["type"] in ("image", "background"):
+                r = by_node.get(n["id"], {"error": "not rendered"})
+                if "error" in r:
+                    n["error"] = r["error"]
+                else:
+                    n["box"] = r["box"]
+                    if r["warnings"]:
+                        n["warnings"] = r["warnings"]
+        u["jobs_count"] = len(u.pop("jobs"))
+        udir = out / u["unit"]
+        udir.mkdir(parents=True, exist_ok=True)
+        (udir / "manifest.json").write_text(json.dumps(u, ensure_ascii=False, indent=1), encoding="utf-8")
+        counts = {}
+        for n in walk_nodes(u["tree"]):
+            counts[n["type"]] = counts.get(n["type"], 0) + 1
+        log(f"[{u['unit']}] " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) + f" -> {udir / 'manifest.json'}")
+    return units

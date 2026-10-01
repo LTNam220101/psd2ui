@@ -1,0 +1,314 @@
+"""Stage 3 — layout: element tree + reference image -> HTML + CSS (Flexbox/Grid), rendered in Chrome and
+diffed against the PSD; the diff report drives fix rounds.
+
+Who writes the layout:
+  - agent mode (default, no API key): Claude Code / Codex / omp running this CLI is the model.
+    `psd2ui layout DIR` writes layout/TASK.md; the agent writes layout/llm/round_<n>.md;
+    `psd2ui layout DIR --check` verifies it and writes layout/FIX.md for the next round.
+  - API mode: `--model provider:id` calls the model and runs the fix rounds automatically.
+
+Per unit writes <out>/<unit>/layout/:
+  layout.html, layout.css    current/best answer, asset paths as assets/<file> (input to the react stage)
+  index.html, style.css      the same, runnable preview (open in a browser)
+  fonts.css                  @font-face for the preview (from --project / --fonts)
+  input.json                 the element list given to the model
+  TASK.md / FIX.md           agent mode: what to write next
+  llm/round_<n>.md           answers
+  verify_r<n>/               compare report per round
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from PIL import Image
+
+from . import compare, fonts, llm, motion, popup
+from . import mapping as M
+
+PROMPT = """You convert a Photoshop design into a static HTML + CSS layout that is pixel-faithful and structurally clean.
+
+Inputs: {image_ref} is the design rendered by Photoshop ({w}x{h} px). The JSON below lists every element to build.
+Coordinates are px on the {w}x{h} stage; box = [x, y, width, height].
+- image/svg: `src` is the exported asset; its box is exact (includes shadows and glows). Never scale or crop it.
+- text: `text` is the exact content (\\n = line break); `css` is exact from the PSD (font, size, line-height, colour,
+  letter-spacing, transform, shadows, stroke). Its box is the INK bounds of the glyphs, which is smaller than the CSS line box.
+- box: a plain CSS rectangle; use its css as given.
+- group: the PSD group that contained these children (a hint for component structure, its box excludes effects).
+- z: stacking order, higher paints above lower.
+- field (optional): the element shows data from the API; list (optional): the element is one instance of a repeated item.
+- motion (optional): the planned animation for this element or group (see Motion rules).
+
+Output exactly two fenced code blocks and nothing else: first ```html, then ```css.
+
+HTML rules:
+- One root <div class="stage">. Allowed tags: div, span, p, h1, h2, h3, button, ul, li, img, br, a.
+  Allowed attributes: class, src, alt, data-psd, data-field, data-list, data-anim. No inline styles, scripts or comments.
+- Groups that carry `motion` (or that you animate) become one wrapper element around their children.
+- Every element of the JSON appears exactly once. Text elements carry data-psd="<psd>" and the exact text (\\n -> <br>).
+- Images: an element whose class sets width/height to the box size and
+  `background: url('<src>') no-repeat; background-size: 100% 100%;`.
+- Elements with `field` carry data-field="<field>". Elements of one `list` are built as identical items (same classes,
+  same inner structure) inside one container carrying data-list="<list>", laid out with flex/grid and `gap`.
+- Interactive things named in the requirement (buttons, tabs, links) are <button> / <a>.
+
+CSS rules:
+- px units only. No @media, no @font-face (fonts are provided), no external resources.
+- Class selectors only (plus :hover/:active/::before/::after on them): no tag, id or universal selectors, which in
+  CSS modules leak to the whole app. Reset buttons on their own class (border: 0; padding: 0; background-color: transparent).
+- `.stage {{ position: relative; width: {w}px; height: {h}px; overflow: hidden; }}`{bg_rule}
+- Structure with Flexbox or Grid: siblings aligned in a row / column / grid (shared top, left or centre line, regular
+  gaps) go in a flex or grid container with `gap`; content inside a panel or button is placed by that container's
+  padding and alignment (e.g. a label centred on a button image: the button is a flex container with centred items).
+- position: absolute only for decorations overlapping other content or elements with no alignment relation, and then
+  relative to the nearest containing component, not the stage, when inside a group.
+- Match every image box within 1px and every text ink box within 2px. For a single-line text with line-height L, place
+  the line box so its vertical centre is the ink box centre; left-aligned text starts at the ink box left edge,
+  centred text is centred on the ink box.
+- Keep stacking: DOM order and z-index must respect z.
+- BEM class names in kebab-case from the requirement's vocabulary when available, else the element/group names and
+  their role (e.g. menu, menu__tab, menu__tab--active, reward-card__icon).
+
+{motion}{context}
+Elements JSON:
+{elements}
+"""
+
+REFINE = """Your previous HTML/CSS was rendered and compared with the design.
+{image_ref} stacks three panels: top = design (Photoshop), middle = your render, bottom = red where pixels differ.
+
+Verification report:
+{report}
+
+Fix every listed position, size and style problem while keeping the Flexbox/Grid structure. Keep all elements.
+Output the complete corrected ```html and ```css blocks and nothing else.
+
+Previous HTML:
+```html
+{html}
+```
+
+Previous CSS:
+```css
+{css}
+```
+"""
+
+BLOCK = re.compile(r"```(html|css)\s*\n(.*?)```", re.S | re.I)
+
+
+def parse(text: str) -> tuple[str, str]:
+    blocks = {k.lower(): v.strip() for k, v in BLOCK.findall(text)}
+    if "html" not in blocks or "css" not in blocks:
+        raise llm.LLMError("model response lacks ```html and ```css blocks")
+    return blocks["html"], blocks["css"]
+
+
+def llm_elements(nodes: list[dict], font_table: dict, missing: set[str], fields: dict | None = None,
+                 lists: dict | None = None, anims: dict | None = None) -> list[dict]:
+    """Manifest tree -> element list for the model. fields/lists/anims: element id -> data field / list / motion."""
+    fields, lists, anims = fields or {}, lists or {}, anims or {}
+    out = []
+    for n in nodes:
+        t = n["type"]
+        e = None
+        if t == "group":
+            kids = llm_elements(n["children"], font_table, missing, fields, lists, anims)
+            if kids:
+                g = {"group": n["name"], "id": n.get("id"), "box": n["box"], "children": kids}
+                if n.get("id") in anims:
+                    g["motion"] = anims[n["id"]]
+                out.append(g)
+        elif t in ("image", "svg") and not n.get("error"):
+            e = {"id": n["id"], "type": t, "src": n["file"], "box": n["box"], "z": n["z"]}
+        elif t == "box":
+            e = {"id": n["id"], "type": "box", "box": n["box"], "css": n["css"], "z": n["z"]}
+        elif t == "text":
+            face, found = fonts.lookup(font_table, n["font_postscript"])
+            if not found:
+                missing.add(n["font_postscript"])
+            css = dict(n["css"], **{"font-family": f"\"{face['family']}\"", "font-weight": face["weight"]})
+            if face["italic"]:
+                css["font-style"] = "italic"
+            e = {"id": n["id"], "type": "text", "psd": n["psd"], "text": n["content"], "box": n["box"],
+                 "css": css, "z": n["z"]}
+            if n.get("runs"):
+                e["runs"] = n["runs"]
+        if e is not None:
+            if e["id"] in fields:
+                e["field"] = fields[e["id"]]
+            if e["id"] in lists:
+                e["list"] = lists[e["id"]]
+            if e["id"] in anims:
+                e["motion"] = anims[e["id"]]
+            out.append(e)
+    return out
+
+
+def write_preview(ldir: Path, html: str, css: str, bg_color: str) -> Path:
+    def rel(s: str) -> str:
+        return re.sub(r"(?<![\w/.])assets/", "../../assets/", s)
+    (ldir / "layout.html").write_text(html + "\n", encoding="utf-8")
+    (ldir / "layout.css").write_text(css + "\n", encoding="utf-8")
+    (ldir / "style.css").write_text(rel(css) + "\n", encoding="utf-8")
+    base = "".join(f"<link rel=\"stylesheet\" href=\"{f}\">\n" for f in ("sweetalert2.css", "modal-base.css")
+                   if (ldir / f).exists())  # popup units: the project's own popup CSS underneath, as in the app
+    doc = ("<!doctype html>\n<html><head><meta charset=\"utf-8\">\n<link rel=\"stylesheet\" href=\"fonts.css\">\n"
+           f"<style>html,body{{margin:0;padding:0;background:{bg_color}}}</style>\n" + base +
+           "<link rel=\"stylesheet\" href=\"style.css\">\n</head><body>\n" + rel(html) + "\n</body></html>\n")
+    (ldir / "index.html").write_text(doc, encoding="utf-8")
+    return ldir / "index.html"
+
+
+def report_text(rep: dict, planned: int = 0) -> str:
+    lines = [f"Overall pixel mismatch: {rep['overall_mismatch_pct']}%"]
+    lines += [f"- {n}" for n in rep["notes"]]
+    worst = [r for r in rep["regions"] if r["mismatch_pct"] >= 5][:12]
+    if worst:
+        lines.append("Worst elements (id, box, mismatch):")
+        lines += [f"- {r['id']} {r['box']} {r['mismatch_pct']}%" for r in worst]
+    bad = [t for t in rep["texts"] if t["issues"]]
+    if bad:
+        lines.append("Text problems (data-psd, text, issues):")
+        lines += [f"- {t['psd']} \"{t['text']}\": {'; '.join(t['issues'])}" for t in bad]
+    motion_rows = rep.get("motion", [])
+    broken = [a for a in motion_rows if a["problems"]]
+    if broken:
+        lines.append("Motion problems (class, data-anim, issues):")
+        lines += [f"- {a['cls']} [{a['anim']}]: {'; '.join(a['problems'])}" for a in broken]
+    if planned and len(motion_rows) < planned:
+        lines.append(f"Motion: {planned} animations planned in mapping.json, only {len(motion_rows)} elements carry "
+                     "data-anim: add the missing ones (see `motion` in the elements JSON).")
+    return "\n".join(lines)
+
+
+def score(rep: dict) -> float:
+    return (rep["overall_mismatch_pct"] + 0.5 * sum(1 for t in rep["texts"] if t["issues"])
+            + 0.5 * sum(1 for a in rep.get("motion", []) if a["problems"]))
+
+
+def context_text(unit: str, requirement: str | None, mp: dict) -> str:
+    """Requirement + mapping section of the prompt (empty without a requirement)."""
+    parts = []
+    u = mp.get("units", {}).get(unit)
+    if u:
+        parts.append("This component: " + json.dumps(u, ensure_ascii=False))
+    if requirement:
+        parts.append("Requirement document (for naming, semantics and which elements are interactive or dynamic; "
+                     "the design decides the visuals):\n\n" + requirement.strip())
+    return ("\nContext:\n" + "\n\n".join(parts) + "\n") if parts else ""
+
+
+def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | None = None, refine: int = 1,
+             max_tokens: int = 16000, requirement: str | None = None, with_motion: bool = True,
+             record: bool = False, project: Path | None = None, log=print) -> dict | None:
+    """mode: "api" (call --model, auto fix rounds) | "agent" (write TASK.md) | "check" (verify latest answer)."""
+    udir = out / unit
+    manifest = json.loads((udir / "manifest.json").read_text(encoding="utf-8"))
+    w, h = manifest["size"]
+    ldir = udir / "layout"
+    (ldir / "llm").mkdir(parents=True, exist_ok=True)
+    mp = M.load(out)
+    fields = {k: v.get("field") for k, v in mp.get("elements", {}).get(unit, {}).items()}
+    lists = {eid: lst["field"] for lst in mp.get("lists", {}).get(unit, []) for eid in lst.get("elements", [])}
+    anims = {eid: {k: v for k, v in a.items() if k != "note"} for eid, a in mp.get("animations", {}).get(unit, {}).items()}
+    missing: set[str] = set()
+    elements = llm_elements(manifest["tree"], font_table, missing, fields, lists, anims)
+    bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
+    (ldir / "input.json").write_text(json.dumps(elements, ensure_ascii=False, indent=1), encoding="utf-8")
+    faces = [fonts.lookup(font_table, n["font_postscript"])[0]
+             for n in _walk(manifest["tree"]) if n["type"] == "text"]
+    (ldir / "fonts.css").write_text(fonts.font_face_css(faces), encoding="utf-8")
+    if missing:
+        log(f"[{unit}] fonts not found (guessed family/weight, preview uses fallback fonts): {sorted(missing)}")
+
+    ref = Path(manifest["reference"])
+    targets = compare.targets_from_manifest(manifest, font_table)
+    bg_rule = (f"\n- `.stage` also gets `background: url('{bg['file']}') no-repeat; background-size: 100% 100%;`"
+               if bg else "")
+    ctx = context_text(unit, requirement, mp)
+    pop = popup.info(unit, mp)
+    if pop:
+        has_base = False
+        if project:
+            for f in popup.base_css(project, ldir):
+                if f.startswith("!"):
+                    log(f"[{unit}] {f[1:]}")
+                elif f == "modal-base.css":
+                    has_base = True
+        ctx = popup.prompt_section(pop[0], pop[1], pop[2], has_base) + ctx
+    fmt = dict(w=w, h=h, bg_rule=bg_rule, context=ctx,
+               motion=motion.prompt_section() if with_motion else "No animation: add no animation or transition.\n",
+               elements=json.dumps(elements, ensure_ascii=False))
+    bg_color = "#000"
+    rounds = sorted(ldir.glob("llm/round_*.md"), key=lambda p: int(p.stem.split("_")[1]))
+    check_cmd = f"psd2ui layout {out} --check --unit {unit}"
+
+    if mode == "agent":
+        sec = out / manifest["screen"] / "sections"
+        img = f"the image `{ref}`" + (f" (zoom crops: `{sec}`)" if manifest["kind"] == "screen" else "")
+        task = PROMPT.format(image_ref=img, **fmt)
+        task += (f"\n---\nOpen the image first. Write your answer (the ```html and ```css blocks) to "
+                 f"`{ldir / 'llm' / 'round_0.md'}`, then run `{check_cmd}` and follow `{ldir / 'FIX.md'}`.\n")
+        (ldir / "TASK.md").write_text(task, encoding="utf-8")
+        log(f"[{unit}] agent task -> {ldir / 'TASK.md'}")
+        return None
+
+    if mode == "check":
+        if not rounds:
+            raise SystemExit(f"[{unit}] no answer yet: write {ldir / 'llm' / 'round_0.md'} (see TASK.md)")
+        n = int(rounds[-1].stem.split("_")[1])
+        html, css = parse(rounds[-1].read_text(encoding="utf-8"))
+        page = write_preview(ldir, html, css, bg_color)
+        rep = compare.run(ref, ldir / f"verify_r{n}", url=page.resolve().as_uri(), targets=targets,
+                          selector=".stage", log=lambda m: log(f"[{unit}] round {n} {m}"))
+        if record:
+            video = compare.record_motion(page.resolve().as_uri(), (w, h), ldir / f"verify_r{n}" / "motion.gif")
+            log(f"[{unit}] motion recording -> {video}")
+        img = f"The image `{ldir / f'verify_r{n}' / 'compare.png'}` (element crops: `{ldir / f'verify_r{n}' / 'regions'}`)"
+        fix = REFINE.format(image_ref=img, report=report_text(rep, len(anims)), html=html, css=css)
+        fix += (f"\n---\nWrite the corrected answer to `{ldir / 'llm' / f'round_{n + 1}.md'}` and run `{check_cmd}` "
+                "again. Stop when every text is `ok`, no motion problem is listed and the remaining mismatch is only "
+                "anti-aliasing / missing fonts. Add `--motion` to the check to record the animation (motion.gif + "
+                "motion.png contact sheet).\n")
+        (ldir / "FIX.md").write_text(fix, encoding="utf-8")
+        bad = sum(1 for t in rep["texts"] if t["issues"])
+        bad_m = sum(1 for a in rep["motion"] if a["problems"])
+        log(f"[{unit}] round {n}: {bad} text issue(s), {len(rep['motion'])} animated / {bad_m} motion problem(s) "
+            f"-> next steps in {ldir / 'FIX.md'}")
+        return {"unit": unit, "round": n, "report": rep, "fonts_missing": sorted(missing)}
+
+    if not model:
+        raise SystemExit("API mode needs --model provider:model-id (anthropic|gemini|openai)")
+    for f in rounds:
+        f.unlink()
+    log(f"[{unit}] asking {model} for the layout ({len(elements)} top-level elements)")
+    text = llm.complete(model, PROMPT.format(image_ref="the attached image", **fmt), [Image.open(ref)],
+                        max_tokens=max_tokens)
+    (ldir / "llm" / "round_0.md").write_text(text, encoding="utf-8")
+    best = None
+    for rnd in range(refine + 1):
+        html, css = parse(text)
+        page = write_preview(ldir, html, css, bg_color)
+        rep = compare.run(ref, ldir / f"verify_r{rnd}", url=page.resolve().as_uri(), targets=targets,
+                          selector=".stage", log=lambda m: log(f"[{unit}] round {rnd} {m}"))
+        if best is None or score(rep) < score(best[2]):
+            best = (html, css, rep, rnd)
+        if rnd == refine:
+            break
+        comp = Image.open(ldir / f"verify_r{rnd}" / "compare.png")
+        text = llm.complete(model, REFINE.format(image_ref="The attached image", report=report_text(rep, len(anims)),
+                                                 html=html, css=css), [comp], max_tokens=max_tokens)
+        (ldir / "llm" / f"round_{rnd + 1}.md").write_text(text, encoding="utf-8")
+    html, css, rep, rnd = best
+    write_preview(ldir, html, css, bg_color)
+    log(f"[{unit}] best round {rnd}: mismatch {rep['overall_mismatch_pct']}% -> {ldir / 'index.html'}")
+    return {"unit": unit, "round": rnd, "report": rep, "fonts_missing": sorted(missing)}
+
+
+def _walk(nodes):
+    for n in nodes:
+        yield n
+        yield from _walk(n.get("children", []))
