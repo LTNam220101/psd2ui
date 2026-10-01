@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -43,7 +44,31 @@ def pick_renderer(name: str) -> str:
     return name
 
 
+HANG_HINT = ("Photoshop is not responding. A dialog may be open in Photoshop (bring it to the front and answer it) "
+             "or a previous script is still running. The PSD2UI_PS_TIMEOUT env var raises the limit (seconds).")
+
+
+def _osascript(script: str, timeout: float) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RenderError(f"no answer from Photoshop within {timeout:.0f}s. {HANG_HINT}") from None
+
+
+def ping_photoshop(timeout: float = 30) -> None:
+    """Fail fast (instead of hanging for hours) when Photoshop is stuck on a dialog or busy."""
+    r = _osascript('with timeout of 20 seconds\ntell application id "com.adobe.Photoshop" to do javascript "1"\nend timeout',
+                   timeout)
+    if r.returncode != 0:
+        if "-1712" in r.stderr:
+            raise RenderError(f"Photoshop did not answer a ping. {HANG_HINT}")
+        raise RenderError(f"osascript failed: {r.stderr.strip()}\nIs this terminal allowed to control "
+                          "Photoshop (System Settings > Privacy & Security > Automation)?")
+
+
 def _photoshop(psd_path: Path, jobs: list[dict]) -> list[Image.Image | str]:
+    ping_photoshop()
+    limit = float(os.environ.get("PSD2UI_PS_TIMEOUT", 300 + 15 * len(jobs)))
     order = sorted(range(len(jobs)), key=lambda i: bool(jobs[i].get("transparent")))
     tmp = Path(tempfile.mkdtemp(prefix="psd2ui_"))
     config = {"psd": str(psd_path), "tmpDir": str(tmp),
@@ -52,11 +77,11 @@ def _photoshop(psd_path: Path, jobs: list[dict]) -> list[Image.Image | str]:
     jsx = "var CONFIG = " + json.dumps(config, ensure_ascii=True) + ";\n" + (HERE / "render.jsx").read_text()
     jsx_path = tmp / "run.jsx"
     jsx_path.write_text(jsx, encoding="utf-8")
-    script = ('with timeout of 7200 seconds\n'
+    script = (f'with timeout of {int(limit) + 30} seconds\n'
               f'tell application id "com.adobe.Photoshop" to do javascript file (POSIX file "{jsx_path}")\n'
               'end timeout')
     try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        r = _osascript(script, limit)
         if r.returncode != 0:
             raise RenderError(f"osascript failed: {r.stderr.strip()}\nIs this terminal allowed to control "
                               "Photoshop (System Settings > Privacy & Security > Automation)?")

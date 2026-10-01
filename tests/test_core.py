@@ -1,0 +1,189 @@
+"""Regression tests for the pure logic of psd2ui (no Photoshop, no browser, no PSD files)."""
+
+import json
+
+import pytest
+
+from psd2ui import bench, compare, mapping, plan, popup, react
+from psd2ui import psd as P
+
+
+# ------------------------------------------------------------------ react: HTML/CSS -> TSX/SCSS
+
+def test_simple_px_values_use_px2res_mixin():
+    _, scss = react.convert('<div class="stage"></div>',
+                            ".a { padding: 10px 20px; margin: 0 auto; border-radius: 44.5px; letter-spacing: -0.2px; }", "X")
+    assert '@include px2res(padding, 10, 20);' in scss
+    assert 'margin: 0 auto;' in scss  # no px: copied unchanged
+    assert '@include px2res(border-radius, 44.5);' in scss
+    assert '@include px2res(letter-spacing, -0.2);' in scss
+
+
+def test_complex_px_values_are_expanded_for_both_aspect_ratios():
+    _, scss = react.convert('<div class="stage"></div>', ".a { text-shadow: 4px 8px 0 #000, -2px 0 1px #fff; }", "X",
+                            stage_w=1920, stage_h=1080)
+    assert "text-shadow: 0.3704vh 0.7407vh 0 #000, -0.1852vh 0 0.0926vh #fff;" in scss
+    assert "@include widescreen {" in scss and "0.2083vw 0.4167vw" in scss
+
+
+def test_keyframes_get_vh_only_because_media_cannot_nest():
+    _, scss = react.convert('<div class="stage"></div>',
+                            "@keyframes up { from { transform: translateY(-10px); } }", "X")
+    assert "translateY(-0.9259vh)" in scss
+    assert "widescreen" not in scss
+
+
+def test_stage_is_forced_to_design_size_and_assets_rewritten():
+    _, scss = react.convert('<div class="stage"></div>',
+                            ".stage { width: 5px; overflow: hidden; background: url('assets/bg.jpg'); }", "X")
+    assert scss.count("px2res(width") == 1 and "px2res(width, 1920)" in scss
+    assert "url(/images/bg.jpg)" in scss
+
+
+def test_tsx_conventions():
+    tsx, _ = react.convert(
+        '<div class="stage"><button class="a b">Lượt {1}</button>'
+        '<span class="t" data-field="user.turns" data-psd="3">2</span><img src="assets/x.png" alt=""></div>',
+        ".a{}", "Home")
+    assert "import clsx from 'clsx'" in tsx
+    assert "className={clsx(style['a'], style['b'])}" in tsx
+    assert "type=\"button\"" in tsx
+    assert "Lượt {'{'}1{'}'}" in tsx          # JSX-special characters escaped, Vietnamese kept
+    assert "{/* TODO: replace with API: user.turns */}" in tsx
+    assert "data-psd" not in tsx and "data-field" not in tsx
+    assert 'src="/images/x.png"' in tsx and "/>" in tsx
+
+
+def test_component_name_must_be_identifier():
+    with pytest.raises(ValueError):
+        react.convert("<div></div>", "", "bad name")
+
+
+def test_modal_conversion_uses_project_modal_and_drops_own_classes():
+    html = ('<div class="stage"><div class="ReactModal__Overlay"><div class="ReactModal__Content swing-in-top-fwd modal-rules">'
+            '<div class="modal-description"><div class="modal-title">Thể lệ</div></div>'
+            '<div class="modal-content"><p class="modal-rules__text">Hi</p></div><a class="close"></a>'
+            '</div></div></div>')
+    tsx, block = react.convert_modal(html, ".stage{width:1px} .modal-rules .x{margin:4px}", "ModalRules", "u1")
+    assert 'wrapperClassName="modal-rules"' in tsx          # <Modal> adds the other classes itself
+    assert 'title="Thể lệ"' in tsx and "hideConfirmButton" in tsx and "hideCloseButton" not in tsx
+    assert 'className="modal-rules__text"' in tsx           # global class, not a CSS-module lookup
+    assert ".stage" not in block and "px2res(margin, 4)" in block  # preview-only rules dropped
+    assert block.startswith("// psd2ui:u1 begin") and block.rstrip().endswith("// psd2ui:u1 end")
+
+
+def test_alert_conversion_builds_show_call():
+    html = ('<div class="stage"><div class="swal2-popup popup-alert popup-success popup-claim"><button class="swal2-close"></button>'
+            '<h2 class="swal2-title"><span>Chúc mừng</span></h2><div class="swal2-html-container">'
+            '<div class="popup-alert__message">Quà<br>sinh nhật</div><div class="popup-alert__items">'
+            '<div class="popup-alert__item"><div class="popup-alert__item--icon"><img src="assets/a.png"></div>'
+            '<div class="popup-alert__item--name">Vé</div></div></div></div>'
+            '<div class="swal2-actions"><button class="swal2-confirm">Nhận</button></div></div></div>')
+    call, _ = react.convert_alert(html, ".a{}", "u2", "success")
+    assert "showSuccess(" in call and '"Quà<br>sinh nhật"' in call
+    assert '"image": "/images/a.png"' in call and '"confirmBtn": "Nhận"' in call
+    assert '"customClass": "popup-success popup-claim"' in call   # showSuccess default class is replaced, so repeated
+    assert "canClose" not in call                                  # close button present
+
+
+# ------------------------------------------------------------------ psd helpers
+
+@pytest.mark.parametrize("ps,weight,italic", [
+    ("CruyffSansVN-Medium", 500, False), ("BalooBhaina2-ExtraBold", 800, False), ("X-Bold", 700, False),
+    ("X-BoldItalic", 700, True), ("Plain", 400, False), ("X-Heavy", 800, False), ("X-Black", 900, False),
+])
+def test_font_guess(ps, weight, italic):
+    g = P.font_guess(ps)
+    assert (g["weight"], g["italic"]) == (weight, italic)
+
+
+def test_slugify_handles_vietnamese():
+    assert P.slugify("CỘT MỐC") == "cot_moc"
+    assert P.slugify("Đăng nhập!") == "dang_nhap"
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Layer 15 copy", None), ("huaban-7094816076", None), ("Shape 647", None), ("Group 8", None),
+    ("vector smart object copy 3", None), ("1544b218cb7f8fef", None),
+    ("CỘT MỐC", "cot_moc"), ("Menu copy", "menu"), ("button play", "button_play"),
+])
+def test_clean_name_rejects_generic_photoshop_names(name, expected):
+    assert plan.clean_name(name) == expected
+
+
+# ------------------------------------------------------------------ popup conventions
+
+def test_popup_info_slug_and_roles():
+    mp = {"units": {"a": {"role": "modal", "component": "ModalClaimMilestone"},
+                    "b": {"role": "alert", "component": "PopupWin", "alert_type": "confirm"},
+                    "c": {"role": "screen", "component": "Home"}}}
+    assert popup.info("a", mp) == ("modal", "claim-milestone", "success")
+    assert popup.info("b", mp) == ("alert", "win", "confirm")
+    assert popup.info("c", mp) is None
+
+
+def test_install_block_is_idempotent(tmp_path):
+    f = tmp_path / "_modal.scss"
+    f.write_text(".keep { color: red; }\n")
+    one = "// psd2ui:u begin\n.a{}\n// psd2ui:u end\n"
+    assert popup.install_block(f, one, "u") == "added"
+    assert popup.install_block(f, one.replace(".a{}", ".b{}"), "u") == "updated"
+    text = f.read_text()
+    assert text.count("psd2ui:u begin") == 1 and ".b{}" in text and ".a{}" not in text and ".keep" in text
+
+
+# ------------------------------------------------------------------ mapping validation
+
+def _unit(tmp_path, name="u1"):
+    d = tmp_path / name
+    d.mkdir()
+    (d / "manifest.json").write_text(json.dumps({
+        "unit": name, "kind": "screen", "screen": name, "size": [10, 10],
+        "tree": [{"type": "text", "id": "t1"}, {"type": "image", "id": "img"}]}))
+
+
+def test_mapping_validation(tmp_path):
+    _unit(tmp_path)
+    ok = {"units": {"u1": {"component": "Home", "role": "screen"}}, "elements": {"u1": {"t1": {"field": "a.b"}}},
+          "animations": {"u1": {"img": {"preset": "float", "trigger": "idle"}}}, "split": [{"id": 3, "name": "x"}]}
+    assert mapping.validate(tmp_path, ok) == []
+    bad = {"units": {"u1": {"component": "Rules", "role": "modal"}, "nope": {}},
+           "elements": {"u1": {"zzz": {}}},
+           "animations": {"u1": {"img": {"preset": "wobble"}, "t1": {"preset": "float", "trigger": "hover"}}},
+           "split": ["x"]}
+    probs = " | ".join(mapping.validate(tmp_path, bad))
+    for expected in ("unknown unit 'nope'", "unknown element id 'zzz'", "unknown preset 'wobble'",
+                     "is a idle preset, trigger says hover", "start with Modal", "split entry"):
+        assert expected in probs
+
+
+# ------------------------------------------------------------------ verification logic
+
+def test_text_check_flags_offset_size_and_missing_text():
+    t = {"psd": 7, "content": "Lượt chơi: 2", "box": [100, 100, 200, 40], "size": 40.0, "color": "#ffffff",
+         "family": "CruyffSansVN", "align": "left"}
+    dom_ok = {"text": "Lượt chơi: 2", "psd": "7", "x": 100, "y": 100, "w": 200, "h": 40, "depth": 3, "fontSize": 40.0,
+              "fontFamily": '"CruyffSansVN"', "fontWeight": "500", "color": "rgb(255, 255, 255)", "fill": "rgb(255, 255, 255)"}
+    assert compare.text_check([t], [dom_ok], 4)[0]["issues"] == []
+    off = dict(dom_ok, x=130, y=100, fontSize=30.0, fill="rgb(0, 0, 0)", color="rgb(0, 0, 0)")
+    issues = " ".join(compare.text_check([t], [off], 4)[0]["issues"])
+    assert "font-size" in issues and "offset" in issues and "color" in issues
+    assert compare.text_check([t], [], 4)[0]["issues"] == ["NOT FOUND in page"]
+
+
+# ------------------------------------------------------------------ bench regression gate
+
+def _row(**kw):
+    base = {"psd": "a.psd", "renderer": "photoshop", "errors": 0, "recon_mean": 1.0, "units": 1, "images": 5,
+            "texts": 3, "t_total": 10.0}
+    return {**base, **kw}
+
+
+def test_bench_compare_gates_on_accuracy_and_errors_not_noise():
+    base = [_row()]
+    assert bench.compare([_row(recon_mean=1.3)], base)[0] == []            # within tolerance
+    assert bench.compare([_row(recon_mean=2.0)], base)[0]                  # accuracy regression
+    assert bench.compare([_row(errors=1)], base)[0]                        # new render error
+    assert bench.compare([_row(failed="boom")], base)[0]                   # now crashes
+    bad, notes = bench.compare([_row(images=9, t_total=30.0)], base)
+    assert bad == [] and any("images" in n for n in notes) and any("slower" in n for n in notes)

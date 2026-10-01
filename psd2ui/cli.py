@@ -232,6 +232,30 @@ def cmd_install(a) -> None:
         "`psd2ui verify --ref <out>/<unit>/reference.png --url http://localhost:5173/<route> --spec <out>/spec.json`")
 
 
+def cmd_bench(a) -> None:
+    from . import bench
+    renderer = render.pick_renderer(a.renderer)
+    paths = [Path(p).expanduser().resolve() for p in a.psds]
+    for p in paths:
+        if not p.exists():
+            sys.exit(f"no such file: {p}")
+    rows = bench.run(paths, Path(a.out), renderer, log)
+    log("\n" + bench.table(rows))
+    if a.save_baseline:
+        bench.save(rows, Path(a.save_baseline))
+        log(f"baseline saved -> {a.save_baseline}")
+    bench.save(rows, Path(a.out) / "bench.json")
+    if a.baseline:
+        bad, notes = bench.compare(rows, json.loads(Path(a.baseline).read_text(encoding="utf-8")))
+        for n in notes:
+            log(f"note: {n}")
+        for b in bad:
+            log(f"REGRESSION: {b}")
+        if bad:
+            sys.exit(1)
+        log("bench: no regression vs baseline")
+
+
 def cmd_verify(a) -> None:
     ref = Path(a.ref)
     targets = None
@@ -339,6 +363,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--threshold", type=int, default=40)
     p.add_argument("--tol", type=float, default=4.0)
     p.add_argument("--out")
+    p = sub.add_parser("bench", help="benchmark extract+assets on PSDs, reconstruction accuracy, regression check")
+    p.add_argument("psds", nargs="+")
+    p.add_argument("--out", default="bench/out")
+    p.add_argument("--renderer", choices=["auto", "photoshop", "psd-tools"], default="auto")
+    p.add_argument("--save-baseline", metavar="FILE")
+    p.add_argument("--baseline", metavar="FILE", help="compare with a saved baseline; exit 1 on regression")
     p = sub.add_parser("run", help="all stages (agent mode stops where the agent has to answer)")
     psd_args(p)
     asset_args(p)
@@ -365,6 +395,8 @@ def main(argv: list[str] | None = None) -> None:
             if not a.url and not a.shot:
                 sys.exit("verify needs --url or --shot")
             cmd_verify(a)
+        elif a.cmd == "bench":
+            cmd_bench(a)
         elif a.cmd == "run":
             cmd_run(a)
     except (render.RenderError, llm.LLMError) as e:

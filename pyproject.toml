@@ -23,3 +23,9 @@ packages = ["psd2ui"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "psd2ui/render.jsx" = "psd2ui/render.jsx"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
