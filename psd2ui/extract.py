@@ -133,7 +133,7 @@ def reference_image(psd, psd_path: Path, renderer: str, log) -> tuple:
     embedded = psd.topil()
     embedded = embedded.convert("RGBA") if embedded is not None else None
     if renderer == "photoshop":
-        live = render.render("photoshop", psd_path, psd, [{"hide": [], "show": []}])[0]
+        live = next(iter(render.render("photoshop", psd_path, psd, [{"hide": [], "show": []}])))[1]
         if isinstance(live, str):
             raise render.RenderError(f"reference render failed: {live}")
         if embedded is not None and embedded.size == live.size:

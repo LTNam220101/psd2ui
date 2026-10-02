@@ -447,20 +447,31 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         unit["background"] = [l.layer_id for l in unit["background"]]
 
     all_jobs = [(u, j) for u in units for j in u["jobs"]]
+    for u, j in all_jobs:  # render only the unit's screen (an artboard), not the whole canvas
+        s = pl.screens[u["screen"]]
+        rect = [max(0, s.x), max(0, s.y), min(psd.width, s.x + s.w), min(psd.height, s.y + s.h)]
+        whole = rect == [0, 0, psd.width, psd.height] or s.layer_id is None
+        j["crop"] = None if whole else rect
+        j["screen"] = None if whole else s.layer_id
     log(f"plan: {len(units)} unit(s), {len(all_jobs)} render job(s), renderer={renderer}")
     if (out / "assets").is_dir():  # re-cut: drop images of the previous plan
         for f in (out / "assets").iterdir():
             if f.is_file():
                 f.unlink()
-    images = render.render(renderer, psd_path, psd, [j for _, j in all_jobs])
     by_node = {}
-    for (u, j), im in zip(all_jobs, images):
+    for idx, im in render.render(renderer, psd_path, psd, [j for _, j in all_jobs], log):
+        u, j = all_jobs[idx]
         scr = pl.screens[u["screen"]]
         if isinstance(im, str):
             by_node[j["node"]] = {"error": im}
             log(f"FAIL {j['file']}: {im}")
             continue
-        im = im.crop((scr.x, scr.y, scr.x + scr.w, scr.y + scr.h))
+        if j["crop"] is None:
+            im = im.crop((scr.x, scr.y, scr.x + scr.w, scr.y + scr.h))
+        elif im.size != (scr.w, scr.h):  # screen partly outside the canvas: place the clamped crop on the screen
+            full = Image.new("RGBA", (scr.w, scr.h), (0, 0, 0, 0))
+            full.paste(im, (j["crop"][0] - scr.x, j["crop"][1] - scr.y))
+            im = full
         x, y = 0, 0
         if j["trim"]:
             bbox = im.getchannel("A").getbbox()

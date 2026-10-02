@@ -96,6 +96,12 @@ def unit_stats(out: Path, units: list[dict]) -> dict:
     return s
 
 
+def _progress(msg: str) -> None:
+    """Bench output stays one line per PSD, except long Photoshop runs, which report progress."""
+    if msg.lstrip().startswith("photoshop:"):
+        print("   " + msg.strip(), flush=True)
+
+
 def run_one(psd_path: Path, out_root: Path, renderer: str, fmt: str = "png") -> dict:
     out = out_root / P.slugify(psd_path.stem)
     row: dict = {"psd": psd_path.name, "size_mb": round(psd_path.stat().st_size / 1e6), "renderer": renderer}
@@ -106,10 +112,10 @@ def run_one(psd_path: Path, out_root: Path, renderer: str, fmt: str = "png") -> 
         row["layers"] = sum(1 for _ in psd.descendants())
         row["t_open"] = round(time.time() - t, 1)
         t = time.time()
-        spec = extract.run(psd_path, psd, out, renderer, None, lambda m: None)
+        spec = extract.run(psd_path, psd, out, renderer, None, _progress)
         row["t_extract"] = round(time.time() - t, 1)
         t = time.time()
-        units = plan.run(psd_path, psd, spec, out, renderer, fmt, "", lambda m: None)
+        units = plan.run(psd_path, psd, spec, out, renderer, fmt, "", _progress)
         row["t_assets"] = round(time.time() - t, 1)
         row["render_jobs"] = sum(u.get("jobs_count", 0) for u in units)
         row.update(unit_stats(out, units))

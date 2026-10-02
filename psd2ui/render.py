@@ -1,7 +1,7 @@
 """Rendering backends + image/SVG writers.
 
-Backends take visibility jobs ({"hide": [ids], "show": [ids], "transparent": bool}) and return the
-full-canvas RGBA render of each job:
+Backends take visibility jobs ({"hide": [ids], "show": [ids], "transparent": bool, "crop": rect}) and yield the
+RGBA render of each job's crop rect (whole canvas without crop), one at a time:
 - photoshop: drives the installed Photoshop via osascript + render.jsx. Pixel-exact (layer effects,
   adjustment layers, smart objects, blend modes are rendered by Photoshop itself).
 - psd-tools: headless fallback. Approximate: psd-tools does not render every effect (e.g. drop
@@ -17,6 +17,8 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +47,8 @@ def pick_renderer(name: str) -> str:
 
 
 HANG_HINT = ("Photoshop is not responding. A dialog may be open in Photoshop (bring it to the front and answer it) "
-             "or a previous script is still running. The PSD2UI_PS_TIMEOUT env var raises the limit (seconds).")
+             "or a previous script is still running. PSD2UI_PS_STALL (seconds without progress, default 300) "
+             "raises the limit.")
 
 
 def _osascript(script: str, timeout: float) -> subprocess.CompletedProcess:
@@ -66,63 +69,86 @@ def ping_photoshop(timeout: float = 30) -> None:
                           "Photoshop (System Settings > Privacy & Security > Automation)?")
 
 
-def _photoshop(psd_path: Path, jobs: list[dict]) -> list[Image.Image | str]:
+def _photoshop(psd_path: Path, jobs: list[dict], log) -> Iterator[tuple[int, Image.Image | str]]:
+    """Yields (job index, RGBA image of the job's crop rect | error). One Photoshop script for all jobs; progress is
+    the PNGs appearing in the temp dir, and a run with no new PNG for PSD2UI_PS_STALL seconds counts as hung."""
     ping_photoshop()
-    limit = float(os.environ.get("PSD2UI_PS_TIMEOUT", 300 + 15 * len(jobs)))
-    order = sorted(range(len(jobs)), key=lambda i: bool(jobs[i].get("transparent")))
+    stall = float(os.environ.get("PSD2UI_PS_STALL", 300))
+    # grouped by artboard (one cropped sub-document each; whole-canvas jobs last), transparent jobs last per group
+    order = sorted(range(len(jobs)), key=lambda i: (jobs[i].get("screen") is None, jobs[i].get("screen") or 0,
+                                                    bool(jobs[i].get("transparent"))))
     tmp = Path(tempfile.mkdtemp(prefix="psd2ui_"))
     config = {"psd": str(psd_path), "tmpDir": str(tmp),
               "jobs": [{"hide": jobs[i].get("hide", []), "show": jobs[i].get("show", []),
-                        "transparent": bool(jobs[i].get("transparent"))} for i in order]}
+                        "transparent": bool(jobs[i].get("transparent")), "screen": jobs[i].get("screen"),
+                        "crop": jobs[i].get("crop")} for i in order]}
     jsx = "var CONFIG = " + json.dumps(config, ensure_ascii=True) + ";\n" + (HERE / "render.jsx").read_text()
     jsx_path = tmp / "run.jsx"
     jsx_path.write_text(jsx, encoding="utf-8")
-    script = (f'with timeout of {int(limit) + 30} seconds\n'
+    script = ('with timeout of 86400 seconds\n'
               f'tell application id "com.adobe.Photoshop" to do javascript file (POSIX file "{jsx_path}")\n'
               'end timeout')
     try:
-        r = _osascript(script, limit)
-        if r.returncode != 0:
-            raise RenderError(f"osascript failed: {r.stderr.strip()}\nIs this terminal allowed to control "
+        proc = subprocess.Popen(["osascript", "-e", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        done, last, t0, step = 0, time.time(), time.time(), 0
+        while proc.poll() is None:
+            time.sleep(2)
+            n = sum(1 for _ in tmp.glob("j*.png"))
+            if n != done:
+                done, last = n, time.time()
+                if len(jobs) > 20 and done * 10 // len(jobs) > step:  # one line per 10 %
+                    step = done * 10 // len(jobs)
+                    log(f"  photoshop: {done}/{len(jobs)} rendered ({time.time() - t0:.0f}s)")
+            elif time.time() - last > stall:
+                proc.kill()
+                raise RenderError(f"Photoshop made no progress for {stall:.0f}s ({done}/{len(jobs)} jobs done). "
+                                  f"{HANG_HINT} Photoshop may still be running the script: wait or restart it.")
+        stdout, stderr = proc.communicate()
+        if proc.returncode != 0:
+            raise RenderError(f"osascript failed: {stderr.strip()}\nIs this terminal allowed to control "
                               "Photoshop (System Settings > Privacy & Security > Automation)?")
-        out: list[Image.Image | str] = ["no result from Photoshop"] * len(jobs)
-        for line in r.stdout.strip().splitlines():
+        status: dict[int, str | None] = {}
+        for line in stdout.strip().splitlines():
             parts = line.split(" ", 2)
             if parts[0] == "fatal":
                 raise RenderError(f"Photoshop: {line}")
             if parts[0] in ("ok", "fail") and len(parts) > 1:
-                pos = int(parts[1])
-                if parts[0] == "ok":
-                    im = Image.open(tmp / f"j{pos:03d}.png")
-                    im.load()
-                    out[order[pos]] = im.convert("RGBA")
-                else:
-                    out[order[pos]] = parts[2] if len(parts) > 2 else "failed"
-        return out
+                status[int(parts[1])] = None if parts[0] == "ok" else (parts[2] if len(parts) > 2 else "failed")
+        for pos, i in enumerate(order):  # read one file at a time: memory stays at one image
+            err = status.get(pos, "no result from Photoshop")
+            if err is not None:
+                yield i, err
+                continue
+            im = Image.open(tmp / f"j{pos:04d}.png")
+            im.load()
+            yield i, im.convert("RGBA")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _psdtools(psd, jobs: list[dict]) -> list[Image.Image | str]:
-    out: list[Image.Image | str] = []
-    for job in jobs:
+def _psdtools(psd, jobs: list[dict]) -> Iterator[tuple[int, Image.Image | str]]:
+    for i, job in enumerate(jobs):
         hide, show = set(job.get("hide", [])), set(job.get("show", []))
 
         def visible(layer, hide=hide, show=show):
             return (layer.visible or layer.layer_id in show) and layer.layer_id not in hide
 
         try:
-            im = psd.composite(force=True, layer_filter=visible)
-            out.append(im.convert("RGBA") if im is not None else "empty render")
+            vp = tuple(job["crop"]) if job.get("crop") else None
+            im = psd.composite(viewport=vp, force=True, layer_filter=visible)
+            yield i, (im.convert("RGBA") if im is not None else "empty render")
         except Exception as e:  # psd-tools raises on some exotic layers
-            out.append(f"psd-tools composite failed: {e}")
-    return out
+            yield i, f"psd-tools composite failed: {e}"
 
 
-def render(renderer: str, psd_path: Path, psd, jobs: list[dict]) -> list[Image.Image | str]:
+def render(renderer: str, psd_path: Path, psd, jobs: list[dict], log=lambda m: None
+           ) -> Iterator[tuple[int, Image.Image | str]]:
+    """Render visibility jobs; yields (job index, image | error message), not necessarily in job order.
+    job = {"hide": [ids], "show": [ids], "transparent": bool, "crop": [x0, y0, x1, y1] | None}; the image covers the
+    crop rect (whole canvas without crop)."""
     if not jobs:
-        return []
-    return _photoshop(psd_path, jobs) if renderer == "photoshop" else _psdtools(psd, jobs)
+        return iter(())
+    return _photoshop(psd_path, jobs, log) if renderer == "photoshop" else _psdtools(psd, jobs)
 
 
 def save_image(im: Image.Image, dest: Path, webp_quality: int = 90) -> list[str]:
