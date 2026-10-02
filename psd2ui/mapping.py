@@ -9,6 +9,7 @@ Produces <out>/mapping.json:
   "lists":    {"<unit>": [{"field": "missions", "elements": ["<id>", …], "note": "repeated item layout"}]},
   "split":    [<psd layer id> | {"id": <psd layer id>, "name": "reward"}, …],
   "animations": {"<unit>": {"<element or group id>": {"preset": "float", "trigger": "idle|enter|hover", "delay": 0.2}}},
+  "header":   {"<unit>": "<group or element id of the persistent header in that unit>"},
   "questions": ["design vs requirement conflicts / gaps"]
 }
 - elements: texts/images whose content comes from data (counters, names, dates, rewards) -> `data-field`
@@ -19,6 +20,7 @@ Produces <out>/mapping.json:
   dynamic or interactive (reward icons inside an artwork, a button inside a panel). `assets` honours it.
 - animations: motion plan (presets from motion.py). Requirement-specified effects first, then the defaults by
   role. Something baked inside a merged image can only move on its own after a split.
+- header: the persistent site header per page unit -> one shared Header component (`react`), removed from pages.
 
 Two ways to produce it:
   - agent (Claude Code / Codex / omp): `psd2ui map DIR` writes MAPPING_TASK.md, the agent writes mapping.json
@@ -63,6 +65,7 @@ Each unit becomes one React component. Look at each reference image before decid
   "split":    [{{"id": <psd layer id>, "name": "snake_case asset name, e.g. reward"}}, …],
   "animations": {{"<unit>": {{"<element or group id>": {{"preset": "<preset>", "trigger": "idle|enter|hover",
                                                      "delay": 0.0, "note": "why"}}}}}},
+  "header":   {{"<unit>": "<id of the group (or image) that is the persistent header in that page unit>"}},
   "questions": ["…"]
 }}
 ```
@@ -79,6 +82,9 @@ Rules:
   (or group) that is exactly one such item, one id per item. Leave static artwork merged.
 - Use the element ids exactly as listed (e.g. t114, choi, b125, g126). After a split, `psd2ui assets` re-cuts and
   the new images get their own ids; run `psd2ui map --check` again and add them to "elements"/"lists"/"animations".
+- "header": the persistent site header shown on every page (logo, nav tabs, user info, rules/history buttons), one id
+  per page unit (screen/tab/page). It becomes one shared Header component and is removed from the pages. Omit it when
+  the design has no persistent header.
 - "animations": the motion plan. Effects named in the requirement come first; otherwise follow the defaults below.
   One entry per id; for a second preset (e.g. hover on a pulsing button) use the id of its group.
   To animate something that is baked into a merged image (a star inside an artwork), split it first.
@@ -183,7 +189,7 @@ def validate(out: Path, data: dict) -> list[str]:
         walk(u["tree"])
         ids[name] = s
     probs = []
-    for sec in ("units", "elements", "lists", "animations"):
+    for sec in ("units", "elements", "lists", "animations", "header"):
         for name in data.get(sec, {}):
             if name not in units:
                 probs.append(f"{sec}: unknown unit {name!r}")
@@ -217,6 +223,11 @@ def validate(out: Path, data: dict) -> list[str]:
     for comp in {v.get("component") for v in data.get("units", {}).values()}:
         if comp and not re.fullmatch(r"[A-Z][A-Za-z0-9]*", comp):
             probs.append(f"component name {comp!r} is not PascalCase")
+    for name, hid in data.get("header", {}).items():
+        if name in ids and hid not in ids[name]:
+            probs.append(f"header.{name}: unknown element id {hid!r}")
+        elif name in units and data.get("units", {}).get(name, {}).get("role") in ("modal", "alert"):
+            probs.append(f"header.{name}: {name} is a popup; the header belongs to page units")
     for x in data.get("split", []):
         if not (isinstance(x, int) or (isinstance(x, dict) and isinstance(x.get("id"), int))):
             probs.append(f"split entry {x!r}: expected a layer id or {{\"id\": <int>, \"name\": \"...\"}}")

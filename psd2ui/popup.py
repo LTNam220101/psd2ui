@@ -121,8 +121,9 @@ def base_css(project: Path, dest: Path) -> list[str]:
     return written
 
 
-def install_block(modal_scss: Path, block: str, unit: str) -> str:
-    """Insert or replace the `// psd2ui:<unit>` block in _modal.scss. Returns 'added' | 'updated'."""
+def install_block(scss: Path, block: str, unit: str) -> str:
+    """Insert or replace the managed `// psd2ui:<unit>` block in an SCSS file. Returns 'added' | 'updated'."""
+    modal_scss = scss
     text = modal_scss.read_text(encoding="utf-8") if modal_scss.exists() else ""
     pat = re.compile(rf"// psd2ui:{re.escape(unit)} begin.*?// psd2ui:{re.escape(unit)} end\n?", re.S)
     if pat.search(text):

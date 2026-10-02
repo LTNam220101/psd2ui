@@ -146,6 +146,8 @@ def cmd_react(a) -> list[Path]:
     mp = M.load(out)
     rdir = out / "react"
     written = []
+    shared_bg = event_background(out, mp)
+    header_done = False
     for u in units_in(out, a.unit):
         ldir = out / u / "layout"
         if not (ldir / "layout.html").exists():
@@ -168,14 +170,33 @@ def cmd_react(a) -> list[Path]:
                        + ":\n\n```ts\n" + call + "```\n")
                 f = rdir / "alerts" / f"{u}.md"
             else:
-                tsx, scss = react.convert(html, css, comp, stage_w=w, stage_h=h)
+                manifest = json.loads((out / u / "manifest.json").read_text(encoding="utf-8"))
+                bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
+                stage_bg = "transparent" if bg and shared_bg and same_image(out / bg["file"], out / shared_bg) else None
+                cut = react.split_header(html, css)
+                if cut:
+                    html, css, h_html, h_css, note = cut
+                    if note:
+                        log(f"[{u}] header: {note}")
+                    if not header_done:  # one shared header, from the first page unit that has it
+                        h_tsx, h_scss = react.convert(h_html, h_css, "Header", stage_w=w, stage_h=h, stage=False,
+                                                      module="./Header.module.scss")
+                        hd = rdir / "layout"
+                        hd.mkdir(parents=True, exist_ok=True)
+                        (hd / "Header.tsx").write_text(h_tsx, encoding="utf-8")
+                        (hd / "Header.module.scss").write_text(h_scss, encoding="utf-8")
+                        written.append(hd / "Header.tsx")
+                        header_done = True
+                        log(f"[{u}] header -> {hd}/Header.tsx, Header.module.scss (shared, z-index 500)")
+                tsx, scss = react.convert(html, css, comp, stage_w=w, stage_h=h, stage_background=stage_bg)
                 d = rdir / "pages" / comp
                 d.mkdir(parents=True, exist_ok=True)
                 (d / "index.tsx").write_text(tsx, encoding="utf-8")
                 (d / "Style.module.scss").write_text(scss, encoding="utf-8")
                 written.append(d)
-                log(f"[{u}] page -> {d}/index.tsx, Style.module.scss" +
-                    ("" if (w, h) == (1920, 1080) else f"  (stage {w}x{h}: px2res assumes the project's $windowWidth/Height)"))
+                log(f"[{u}] page -> {d}/index.tsx, Style.module.scss" + (" (header removed)" if cut else "")
+                    + (" (background on #main-body)" if stage_bg else (" (own backdrop on .stage)" if bg else ""))
+                    + ("" if (w, h) == (1920, 1080) else f"  (stage {w}x{h}: px2res assumes the project's $windowWidth/Height)"))
                 continue
         except ValueError as e:
             log(f"[{u}] skipped: {e}")
@@ -187,7 +208,38 @@ def cmd_react(a) -> list[Path]:
         s.write_text(block, encoding="utf-8")
         written.append(f)
         log(f"[{u}] {pop[0]} -> {f}, styles -> {s} (for src/styles/base/_modal.scss)")
+    if shared_bg:
+        blk = rdir / "base_scss" / "background.scss"
+        blk.parent.mkdir(parents=True, exist_ok=True)
+        blk.write_text("// psd2ui:background begin — generated, re-run `psd2ui install` to update\n"
+                       f"#main-body {{\n  background-image: url(/images/{Path(shared_bg).name});\n"
+                       "  background-size: 100% 100%;\n}\n// psd2ui:background end\n", encoding="utf-8")
+        log(f"event background {Path(shared_bg).name} -> {blk} (for src/styles/base/_base.scss)")
     return written
+
+
+def event_background(out: Path, mp: dict) -> str | None:
+    """Background file of the main screen (role screen, else the first page unit): the site background."""
+    pages = [u for u in units_in(out, None) if not popup.info(u, mp)]
+    roles = {u: mp.get("units", {}).get(u, {}).get("role") for u in pages}
+    for u in sorted(pages, key=lambda u: roles[u] != "screen"):
+        tree = json.loads((out / u / "manifest.json").read_text(encoding="utf-8"))["tree"]
+        bg = next((n for n in tree if n["type"] == "background" and not n.get("error")), None)
+        if bg:
+            return bg["file"]
+    return None
+
+
+def same_image(a: Path, b: Path) -> bool:
+    """Equal pixels (JPEG noise tolerated): each unit renders its own background file."""
+    if a == b:
+        return True
+    from PIL import Image
+    import numpy as np
+    ia, ib = Image.open(a).convert("RGB"), Image.open(b).convert("RGB")
+    if ia.size != ib.size:
+        return False
+    return float(np.abs(np.asarray(ia, np.int16) - np.asarray(ib, np.int16)).mean()) < 2.0
 
 
 def cmd_install(a) -> None:
@@ -212,6 +264,20 @@ def cmd_install(a) -> None:
             continue
         shutil.copytree(d, dest, dirs_exist_ok=True)
         log(f"installed page {dest}")
+    for f in sorted((rdir / "layout").glob("*")) if (rdir / "layout").exists() else []:
+        dest = project / "src" / "layouts" / f.name
+        if dest.exists() and not a.force:
+            skipped.append(f"src/layouts/{f.name}")
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dest)
+        log(f"installed {dest}" + ("  (rendered by MainLayout above every page; wire its buttons to the store flags)"
+                                    if f.suffix == ".tsx" else ""))
+    bg_blk = rdir / "base_scss" / "background.scss"
+    if bg_blk.exists():
+        base = project / "src" / "styles" / "base" / "_base.scss"
+        how = popup.install_block(base, bg_blk.read_text(encoding="utf-8"), "background")
+        log(f"{how} psd2ui:background block in {base} (#main-body)")
     for f in sorted((rdir / "modals").glob("*.tsx")) if (rdir / "modals").exists() else []:
         dest = project / "src" / "components" / "Modal" / f.name
         if dest.exists() and not a.force:

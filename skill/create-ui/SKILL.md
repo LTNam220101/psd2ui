@@ -96,6 +96,8 @@ Read MAPPING_TASK.md, open every unit's reference image, and write `design/<even
 - `split`: dynamic/interactive things merged into a bigger artwork (the task lists the inner layer ids), plus
   decorations that must move on their own. Use `{"id": <layer>, "name": "reward"}`.
 - `animations`: the motion plan (presets + role defaults are listed in the task); requirement effects first.
+- `header`: the persistent site header, one group id per page unit (`{"<unit>": "g426"}`). `react` turns it into one
+  shared `Header` component and removes it from every page.
 
 ```bash
 $P2U map design/<event> --check    # validates ids/presets/roles, prints questions
@@ -152,6 +154,10 @@ npm run generate-css                      # or: bun run generate-css / node tool
 
 - Pages → `src/pages/<Component>/` (`index.tsx` + `Style.module.scss`, px2res). Assets → `public/images/` (existing
   files are kept unless `--force`).
+- Header (mapping `header`) → `src/layouts/Header.tsx` + `Header.module.scss`: `<header>` at its stage position,
+  `z-index: 500`, removed from the pages. The project's existing `Header.tsx` is kept unless `--force`.
+- Event background (the main screen's) → a `// psd2ui:background` block for `#main-body` in `_base.scss`; pages
+  with the same background get `.stage { background: transparent }`, pages with their own backdrop keep it.
 - Modals → `src/components/Modal/Modal<Name>.tsx` (wraps the project's `<Modal>`).
 - Popup styles (modal + alert) → a `// psd2ui:<unit>` block in `src/styles/base/_modal.scss`, replaced on re-install.
 - Alerts → `design/<event>/react/alerts/<unit>.md` holds the exact `showSuccess/showError/showConfirm(...)` call.
@@ -160,13 +166,13 @@ npm run generate-css                      # or: bun run generate-css / node tool
 
 ## Step 6 — Wire into the app: header first, then pages, then verify
 
-1. **Header first** (every page depends on it): move the generated header/menu into `src/layouts/Header.tsx` (or
-   `MainLayout.tsx`) once instead of keeping a copy per page. Wrap it in `<header>` with `z-index: 500;
-   pointer-events: auto;`, its children `z-index: 501`; active tab via `NavLink` or an active class; rules/history open
-   via store flags (`updateState('modalRulesStatus', true)`), never API calls. Confirm it renders and switches tabs.
-2. **Global background**: the event background goes on the root (`#main-body` / `body` in `_base.scss`). Every page and
-   tab `.stage` uses `background: transparent` — remove the generated `.stage` background image from child pages; child
-   backdrops (e.g. a spin field) stay at `z-index: 1`, below the header.
+1. **Header first** (every page depends on it): `react`/`install` already produced `src/layouts/Header.tsx`, rendered
+   once by `MainLayout`. Turn the tabs into `NavLink`s (active state from the route), open rules/history via store
+   flags (`updateState('modalRulesStatus', true)`), never API calls; keep logic the old header had (user name, event
+   dates) as hardcoded values / TODOs. Confirm it renders above every page and switches tabs.
+2. **Global background**: already on `#main-body` (managed block) and child `.stage`s are transparent. Check that the
+   install log says `background on #main-body` for every page that should share it; child backdrops (e.g. a spin
+   field) stay at `z-index: 1`, below the header.
 3. **Routes**: add them in `src/App.tsx` under `MainLayout`; a replacing event is mounted at `/` and the obsolete event
    pages/routes are removed.
 4. **Pages one by one**: split into components under `src/components/feature/<Feature>/` (one component per file,
@@ -221,7 +227,7 @@ on while the report lists text issues or a layer with unexplained mismatch (dyna
 | Missing fonts in the report | `--project .` resolves fonts from `_fonts.scss`; add missing font files to `public/fonts` |
 | Names clashing with existing images | `--prefix <event>_` on `assets` |
 | A popup built as a page / its own module | `role: modal` or `role: alert` in mapping.json; styles in `_modal.scss` |
-| Header copied into every page | Move it to `src/layouts/Header.tsx` once (Step 6.1), `z-index: 500` |
+| Header copied into every page | Set `header` in mapping.json; `react` makes one `src/layouts/Header.tsx` (`z-index: 500`) |
 | Child page `.stage` hiding the global background | Remove its background; `background: transparent` |
 | Child screen background covering the header | Header `z-index: 500`, child backdrops `z-index: 1` |
 | Splitting a continuous ribbon into separate screens | One horizontal strip with scroll/drag and arrows |

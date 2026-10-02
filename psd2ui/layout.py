@@ -40,12 +40,13 @@ Coordinates are px on the {w}x{h} stage; box = [x, y, width, height].
 - z: stacking order, higher paints above lower.
 - field (optional): the element shows data from the API; list (optional): the element is one instance of a repeated item.
 - motion (optional): the planned animation for this element or group (see Motion rules).
+- header (optional): the persistent site header (logo, nav tabs, user info, rules/history buttons).
 
 Output exactly two fenced code blocks and nothing else: first ```html, then ```css.
 
 HTML rules:
 - One root <div class="stage">. Allowed tags: div, span, p, h1, h2, h3, button, ul, li, img, br, a.
-  Allowed attributes: class, src, alt, data-psd, data-field, data-list, data-anim. No inline styles, scripts or comments.
+  Allowed attributes: class, src, alt, data-psd, data-field, data-list, data-anim, data-header. No inline styles, scripts or comments.
 - Groups that carry `motion` (or that you animate) become one wrapper element around their children.
 - Every element of the JSON appears exactly once. Text elements carry data-psd="<psd>" and the exact text (\\n -> <br>).
 - Images: an element whose class sets width/height to the box size and
@@ -53,6 +54,8 @@ HTML rules:
 - Elements with `field` carry data-field="<field>". Elements of one `list` are built as identical items (same classes,
   same inner structure) inside one container carrying data-list="<list>", laid out with flex/grid and `gap`.
 - Interactive things named in the requirement (buttons, tabs, links) are <button> / <a>.
+- The element with `header` is one wrapper carrying data-header around all its children: `psd2ui react` moves it
+  into the shared Header component (z-index 500), so nothing outside it may depend on it.
 
 CSS rules:
 - px units only. No @media, no @font-face (fonts are provided), no external resources.
@@ -64,9 +67,8 @@ CSS rules:
   padding and alignment (e.g. a label centred on a button image: the button is a flex container with centred items).
 - position: absolute only for decorations overlapping other content or elements with no alignment relation, and then
   relative to the nearest containing component, not the stage, when inside a group.
-- Match every image box within 1px and every text ink box within 2px. For a single-line text with line-height L, place
-  the line box so its vertical centre is the ink box centre; left-aligned text starts at the ink box left edge,
-  centred text is centred on the ink box.
+- Match every image box within 1px and every text ink box within 2px. When a draft (round_0.md) exists, keep its
+  text positions: they are computed from the font's real metrics, not from the ink box centre.
 - Keep stacking: DOM order and z-index must respect z.
 - BEM class names in kebab-case from the requirement's vocabulary when available, else the element/group names and
   their role (e.g. menu, menu__tab, menu__tab--active, reward-card__icon).
@@ -107,19 +109,22 @@ def parse(text: str) -> tuple[str, str]:
 
 
 def llm_elements(nodes: list[dict], font_table: dict, missing: set[str], fields: dict | None = None,
-                 lists: dict | None = None, anims: dict | None = None) -> list[dict]:
-    """Manifest tree -> element list for the model. fields/lists/anims: element id -> data field / list / motion."""
+                 lists: dict | None = None, anims: dict | None = None, header: str | None = None) -> list[dict]:
+    """Manifest tree -> element list for the model. fields/lists/anims: element id -> data field / list / motion;
+    header: id of the persistent header (mapping "header")."""
     fields, lists, anims = fields or {}, lists or {}, anims or {}
     out = []
     for n in nodes:
         t = n["type"]
         e = None
         if t == "group":
-            kids = llm_elements(n["children"], font_table, missing, fields, lists, anims)
+            kids = llm_elements(n["children"], font_table, missing, fields, lists, anims, header)
             if kids:
                 g = {"group": n["name"], "id": n.get("id"), "box": n["box"], "children": kids}
                 if n.get("id") in anims:
                     g["motion"] = anims[n["id"]]
+                if header is not None and n.get("id") == header:
+                    g["header"] = True
                 out.append(g)
         elif t in ("image", "svg") and not n.get("error"):
             e = {"id": n["id"], "type": t, "src": n["file"], "box": n["box"], "z": n["z"]}
@@ -143,6 +148,8 @@ def llm_elements(nodes: list[dict], font_table: dict, missing: set[str], fields:
                 e["list"] = lists[e["id"]]
             if e["id"] in anims:
                 e["motion"] = anims[e["id"]]
+            if header is not None and e["id"] == header:
+                e["header"] = True
             out.append(e)
     return out
 
@@ -215,7 +222,7 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
     lists = {eid: lst["field"] for lst in mp.get("lists", {}).get(unit, []) for eid in lst.get("elements", [])}
     anims = {eid: {k: v for k, v in a.items() if k != "note"} for eid, a in mp.get("animations", {}).get(unit, {}).items()}
     missing: set[str] = set()
-    elements = llm_elements(manifest["tree"], font_table, missing, fields, lists, anims)
+    elements = llm_elements(manifest["tree"], font_table, missing, fields, lists, anims, mp.get("header", {}).get(unit))
     bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
     (ldir / "input.json").write_text(json.dumps(elements, ensure_ascii=False, indent=1), encoding="utf-8")
     faces = [fonts.lookup(font_table, n["font_postscript"])[0]

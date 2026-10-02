@@ -16,19 +16,94 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
-__all__ = ["convert", "convert_modal", "convert_alert"]
+__all__ = ["convert", "convert_modal", "convert_alert", "split_header"]
 
 
 def convert(html: str, css: str, component: str, *, stage_w: int = 1920, stage_h: int = 1080,
-            image_prefix: str = "/images/") -> tuple[str, str]:
-    """Return (tsx_source, scss_source) for src/pages/<component>/index.tsx + Style.module.scss."""
+            image_prefix: str = "/images/", stage: bool = True, stage_background: str | None = None,
+            module: str = "./Style.module.scss") -> tuple[str, str]:
+    """Return (tsx_source, scss_source) for src/pages/<component>/index.tsx + Style.module.scss.
+    stage=False: a component that is not a page (no forced `.stage` rule). stage_background="transparent": the
+    page's background lives on the root layout (shared event background), so `.stage` gets none."""
     if not re.fullmatch(r"[A-Za-z_$][\w$]*", component):
         raise ValueError(f"component must be a valid JS identifier, got {component!r}")
     if stage_w <= 0 or stage_h <= 0:
         raise ValueError(f"stage size must be positive, got {stage_w}x{stage_h}")
-    tsx = _html_to_tsx(html, component, image_prefix)
-    scss = _css_to_scss(css, component, stage_w=stage_w, stage_h=stage_h, image_prefix=image_prefix)
+    tsx = _html_to_tsx(html, component, image_prefix, module)
+    scss = _css_to_scss(css, component, stage_w=stage_w, stage_h=stage_h, image_prefix=image_prefix,
+                        stage=stage, stage_background=stage_background)
     return tsx, scss
+
+
+def split_header(html: str, css: str) -> tuple[str, str, str, str, str | None] | None:
+    """Cut the element marked data-header out of a page layout -> (page html, page css, header html, header css,
+    note), or None when there is none. The header root becomes <header> with z-index 500 (above every page
+    backdrop), placed relative to the stage: offsets of absolutely positioned ancestors are added to its left/top
+    (note says so when an ancestor is laid out by flow/flex and the offset cannot be known). Rules that only touch
+    header classes move with it, @keyframes are kept on both sides."""
+    root = _tree(html)
+    path = _path_to_attr(root, "data-header")
+    if path is None:
+        return None
+    *ancestors, el = path
+    ancestors[-1].children.remove(el)
+    el.tag = "header"
+    el.attrs = [(k, v) for k, v in el.attrs if k != "data-header"]
+    if not _classes(el):
+        el.attrs.append(("class", "event-header"))
+    root_cls = _classes(el)[0]
+    head_classes = {c for n in [el, *_walk_el(el)] for c in _classes(n)}
+    items = _parse_css(_strip_comments(css))
+    rules = {it.prelude.strip(): it for it in items if isinstance(it, _Block)}
+
+    def px(cls: str, prop: str) -> float | None:
+        rule = rules.get(f".{cls}")
+        d = next((c for c in rule.children if isinstance(c, _Decl) and c.prop == prop), None) if rule else None
+        m = re.fullmatch(r"(-?[\d.]+)px", d.value.strip()) if d else None
+        return float(m.group(1)) if m else None
+
+    dx = dy = 0.0
+    note = None
+    for anc in ancestors[1:]:  # ancestors[0] is the document root
+        cls = _classes(anc)
+        if not cls or cls[0] == "stage":
+            continue
+        x, y = px(cls[0], "left"), px(cls[0], "top")
+        if x is None or y is None:
+            note = f"ancestor .{cls[0]} has no px left/top: check the header position"
+            continue
+        dx, dy = dx + x, dy + y
+    page_items, head_items = [], []
+    for it in items:
+        if isinstance(it, _Block) and re.match(r"@(?:-\w+-)?keyframes", it.prelude):
+            page_items.append(it)
+            head_items.append(it)
+            continue
+        cls = set(re.findall(r"\.([\w-]+)", it.prelude)) if isinstance(it, _Block) else set()
+        (head_items if cls and cls <= head_classes else page_items).append(it)
+    extra = [_Decl("z-index", "500", False), _Decl("pointer-events", "auto", False)]
+    if dx or dy:
+        x, y = px(root_cls, "left") or 0.0, px(root_cls, "top") or 0.0
+        extra += [_Decl("left", f"{x + dx:g}px", False), _Decl("top", f"{y + dy:g}px", False)]
+    own = rules.get(f".{root_cls}")
+    if own is None:
+        head_items.append(_Block(f".{root_cls}", extra))
+    else:  # same rule, so the header position stays readable in one place
+        props = {d.prop for d in extra}
+        own.children = [c for c in own.children if not (isinstance(c, _Decl) and c.prop in props)] + extra
+    return _to_html(root.children), _css_text(page_items), _to_html([el]), _css_text(head_items), note
+
+
+def _path_to_attr(el: _Element, attr: str) -> list[_Element] | None:
+    """[el, …ancestors…, element carrying `attr`] for the first such descendant."""
+    for c in el.children:
+        if isinstance(c, _Element):
+            if any(k == attr for k, _ in c.attrs):
+                return [el, c]
+            sub = _path_to_attr(c, attr)
+            if sub:
+                return [el, *sub]
+    return None
 
 
 # --------------------------------------------------------------------------------------------- HTML
@@ -96,7 +171,7 @@ class _TreeBuilder(HTMLParser):
     # comments, doctype, processing instructions are dropped (no handlers)
 
 
-def _html_to_tsx(html: str, component: str, image_prefix: str) -> str:
+def _html_to_tsx(html: str, component: str, image_prefix: str, module: str = "./Style.module.scss") -> str:
     builder = _TreeBuilder()
     builder.feed(html)
     builder.close()
@@ -107,7 +182,7 @@ def _html_to_tsx(html: str, component: str, image_prefix: str) -> str:
     else:
         body = _render_children_block("<>", "</>", parts, 2, image_prefix, state)
     imports = ["import clsx from 'clsx'"] if state["clsx"] else []
-    imports.append("import style from './Style.module.scss'")
+    imports.append(f"import style from '{module}'")
     return "\n".join([
         *imports,
         "",
@@ -162,7 +237,7 @@ def _render_attrs(el: _Element, image_prefix: str, state: dict) -> str:
     out: list[str] = []
     has_type = False
     for name, value in el.attrs:
-        if name in ("data-psd", "data-field", "data-list", "data-anim", "style") or name.startswith("on"):
+        if name in ("data-psd", "data-field", "data-list", "data-anim", "data-header", "style") or name.startswith("on"):
             continue
         if name == "class":
             classes = (value or "").split()
@@ -433,23 +508,39 @@ def _emit(items: list[_Decl | _Block | str], depth: int, stage_w: int, stage_h: 
     return lines
 
 
-def _css_to_scss(css: str, component: str, *, stage_w: int, stage_h: int, image_prefix: str) -> str:
+def _css_to_scss(css: str, component: str, *, stage_w: int, stage_h: int, image_prefix: str, stage: bool = True,
+                 stage_background: str | None = None) -> str:
     items = _parse_css(_strip_comments(css))
-    stage_decls: list[_Decl | _Block | str] = [
-        _Decl("position", "relative", False),
-        _Decl("width", f"{stage_w}px", False),
-        _Decl("height", f"{stage_h}px", False),
-    ]
-    stage = next((it for it in items if isinstance(it, _Block) and it.prelude == ".stage"), None)
-    if stage is None:
-        items.insert(0, _Block(".stage", stage_decls))
-    else:
-        stage.children = stage_decls + [
-            c for c in stage.children
-            if not (isinstance(c, _Decl) and c.prop in ("position", "width", "height"))
+    if stage:
+        stage_decls: list[_Decl | _Block | str] = [
+            _Decl("position", "relative", False),
+            _Decl("width", f"{stage_w}px", False),
+            _Decl("height", f"{stage_h}px", False),
         ]
+        drop = {"position", "width", "height"}
+        if stage_background:
+            stage_decls.append(_Decl("background", stage_background, False))
+            drop |= {"background", "background-image", "background-size", "background-repeat", "background-position",
+                     "background-color"}
+        rule = next((it for it in items if isinstance(it, _Block) and it.prelude == ".stage"), None)
+        if rule is None:
+            items.insert(0, _Block(".stage", stage_decls))
+        else:
+            rule.children = stage_decls + [c for c in rule.children if not (isinstance(c, _Decl) and c.prop in drop)]
     header = f"// Generated by psd2ui from {component} layout. Sizes are PSD px via px2res."
     return "\n".join([header, "", *_emit(items, 0, stage_w, stage_h, image_prefix), ""])
+
+
+def _css_text(items: list) -> str:
+    out = []
+    for it in items:
+        if isinstance(it, str):
+            out.append(it + ";")
+        elif isinstance(it, _Decl):
+            out.append(f"{it.prop}: {it.value}{' !important' if it.important else ''};")
+        else:
+            out.append(f"{it.prelude} {{ {' '.join(_css_text([c]) for c in it.children)} }}")
+    return "\n".join(out)
 
 
 # ------------------------------------------------------------------------------ popups (project Modal/alert)
@@ -518,6 +609,18 @@ def _tree(html: str) -> _Element:
     b.close()
     return b.root
 
+
+
+def _to_html(nodes: list[_Element | str]) -> str:
+    """Serialize a parsed layout back to HTML, keeping every attribute (data-* drive the TODO comments)."""
+    out = []
+    for n in nodes:
+        if isinstance(n, str):
+            out.append(n.replace("&", "&amp;").replace("<", "&lt;"))
+            continue
+        a = "".join(f" {k}" if v is None else f' {k}="{v}"' for k, v in n.attrs)
+        out.append(f"<{n.tag}{a}>" if n.tag in _VOID_TAGS else f"<{n.tag}{a}>{_to_html(n.children)}</{n.tag}>")
+    return "".join(out)
 
 def convert_modal(html: str, css: str, component: str, unit: str, *, stage_w: int = 1920, stage_h: int = 1080,
                   image_prefix: str = "/images/") -> tuple[str, str]:

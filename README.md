@@ -153,6 +153,15 @@ Text styles are exact from the PSD engine data (size × transform, leading, trac
 including group Color Overlays; drop shadow / stroke / glow / gradient overlay → CSS). With `--project`,
 font families/weights come from the project's `@font-face` rules and preview uses the same font files.
 
+## Shared header and background
+
+- `mapping.json` `"header": {"<unit>": "<group id>"}` marks the persistent header in each page unit. The layout keeps
+  it as one `data-header` wrapper; `react` cuts it out of every page and writes one `react/layout/Header.tsx` +
+  `Header.module.scss` (`<header>`, stage coordinates, `z-index: 500`); `install` copies it to `src/layouts/`.
+- The main screen's background is the event background: `react` writes a `// psd2ui:background` block for
+  `#main-body` (installed into `src/styles/base/_base.scss`), and every page whose background has the same pixels gets
+  `.stage { background: transparent }`. Pages with their own backdrop keep it.
+
 ## Draft layout
 
 `layout` (agent mode) writes `layout/llm/round_0.md` itself and checks it, so the agent starts from a page that

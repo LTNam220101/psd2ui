@@ -251,3 +251,38 @@ def test_text_without_font_file_is_centred_on_its_ink_box():
          "css": {"font-size": "20px", "line-height": "30px", "text-align": "left"}}
     box, _ = draft.line_box(n, {})
     assert box[1] == 200 + 10 - 15 and box[3] == 30
+
+
+# ------------------------------------------------------------------ shared header / background
+
+def test_split_header_moves_header_to_stage_coordinates_with_its_rules():
+    from psd2ui import react
+    html = ('<div class="stage"><div class="frame"><div class="menu" data-header><div class="menu__tab"></div></div>'
+            '<div class="table"></div></div></div>')
+    css = (".stage { position: relative; } .frame { position: absolute; left: 29px; top: 18px; }"
+           " .menu { position: absolute; left: 14px; top: 0px; width: 100px; }"
+           " .menu__tab { width: 10px; animation: pulse 1s infinite; } .table { width: 5px; }"
+           " @keyframes pulse { 50% { opacity: .5; } }")
+    page_html, page_css, head_html, head_css, note = react.split_header(html, css)
+    assert "menu" not in page_html and 'class="table"' in page_html
+    assert head_html.startswith('<header class="menu">') and "data-header" not in head_html
+    assert ".menu__tab" in head_css and ".menu__tab" not in page_css and ".table" in page_css
+    assert "@keyframes pulse" in head_css and "@keyframes pulse" in page_css
+    assert "left: 43px;" in head_css and "top: 18px;" in head_css and "z-index: 500;" in head_css
+    assert note is None
+    assert react.split_header('<div class="stage"></div>', "") is None
+
+
+def test_split_header_flags_an_ancestor_without_known_offset():
+    from psd2ui import react
+    html = '<div class="stage"><div class="row"><div class="menu" data-header></div></div></div>'
+    css = ".row { display: flex; } .menu { position: absolute; left: 5px; top: 5px; }"
+    assert "row" in react.split_header(html, css)[4]
+
+
+def test_shared_background_page_stage_is_transparent():
+    from psd2ui import react
+    css = ".stage { position: relative; background: url('assets/bg.jpg') no-repeat; background-size: 100% 100%; }"
+    _, scss = react.convert('<div class="stage"></div>', css, "Home", stage_background="transparent")
+    stage = scss.split(".stage {", 1)[1].split("}", 1)[0]
+    assert "background: transparent;" in stage and "url(" not in stage and "background-size" not in stage

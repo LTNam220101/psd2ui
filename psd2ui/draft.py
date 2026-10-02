@@ -105,6 +105,7 @@ class Draft:
         self.fields = {k: v.get("field") for k, v in mp.get("elements", {}).get(unit, {}).items()}
         self.lists = {e: l["field"] for l in mp.get("lists", {}).get(unit, []) for e in l.get("elements", [])}
         self.anims = mp.get("animations", {}).get(unit, {})
+        self.header = mp.get("header", {}).get(unit)
         self.used: set[str] = set()
         self.css: list[str] = []
         self.keyframes: dict[str, str] = {}
@@ -216,6 +217,8 @@ class Draft:
             nid = n.get("id")
             if nid in self.fields:
                 attrs += f' data-field="{self.fields[nid]}"'
+            if nid is not None and nid == self.header:
+                attrs += " data-header"
             if t == "group":
                 kids = n["children"]
                 axis = self.flex_axis(kids)
