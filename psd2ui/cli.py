@@ -128,7 +128,8 @@ def cmd_layout(a) -> list[dict | None]:
     project = Path(a.project).expanduser() if getattr(a, "project", None) else None
     res = [layout.run_unit(out, u, mode, table, model=a.model, refine=a.refine, max_tokens=a.max_tokens,
                            requirement=req_text, with_motion=not a.no_motion,
-                           record=getattr(a, "motion", False), project=project, log=log)
+                           record=getattr(a, "motion", False), project=project,
+                           draft=not getattr(a, "no_draft", False), log=log)
            for u in units_in(out, a.unit)]
     if mode == "agent":
         log("next: for each unit write layout/llm/round_0.md from its TASK.md, then "
@@ -323,6 +324,7 @@ def main(argv: list[str] | None = None) -> None:
         model_args(p)
         p.add_argument("--refine", type=int, default=1, help="API mode: render/diff/fix rounds after the first answer")
         p.add_argument("--no-motion", action="store_true", help="static layout: no animation presets")
+        p.add_argument("--no-draft", action="store_true", help="agent mode: no generated round_0.md draft")
         p.add_argument("--project", help="React project: fonts from its @font-face rules")
         p.add_argument("--fonts", help="directory of font files (when there is no project)")
 

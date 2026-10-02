@@ -203,7 +203,7 @@ def context_text(unit: str, requirement: str | None, mp: dict) -> str:
 
 def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | None = None, refine: int = 1,
              max_tokens: int = 16000, requirement: str | None = None, with_motion: bool = True,
-             record: bool = False, project: Path | None = None, log=print) -> dict | None:
+             record: bool = False, project: Path | None = None, draft: bool = True, log=print) -> dict | None:
     """mode: "api" (call --model, auto fix rounds) | "agent" (write TASK.md) | "check" (verify latest answer)."""
     udir = out / unit
     manifest = json.loads((udir / "manifest.json").read_text(encoding="utf-8"))
@@ -250,10 +250,27 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
         sec = out / manifest["screen"] / "sections"
         img = f"the image `{ref}`" + (f" (zoom crops: `{sec}`)" if manifest["kind"] == "screen" else "")
         task = PROMPT.format(image_ref=img, **fmt)
-        task += (f"\n---\nOpen the image first. Write your answer (the ```html and ```css blocks) to "
-                 f"`{ldir / 'llm' / 'round_0.md'}`, then run `{check_cmd}` and follow `{ldir / 'FIX.md'}`.\n")
+        make_draft = draft and pop is None and not rounds
+        if make_draft:
+            from . import draft as D
+            html, css, notes = D.build(manifest, font_table, mp, unit)
+            (ldir / "llm" / "round_0.md").write_text(f"```html\n{html}\n```\n\n```css\n{css}\n```\n", encoding="utf-8")
+            for nt in notes:
+                log(f"[{unit}] draft: {nt}")
+            task += (f"\n---\nA generated draft is in `{ldir / 'llm' / 'round_0.md'}`: exact positions (absolute inside "
+                     "PSD-group containers, flex for evenly spaced rows/columns), text placed with the font metrics, "
+                     "mapping attributes and motion already applied. It has been checked: read "
+                     f"`{ldir / 'FIX.md'}`. Improve it into round_1.md: semantic BEM names, components and flex/grid "
+                     "where elements form rows, columns or lists, <button>/<a> for interactive things; keep every "
+                     f"check green. Then run `{check_cmd}`.\n")
+        else:
+            task += (f"\n---\nOpen the image first. Write your answer (the ```html and ```css blocks) to "
+                     f"`{ldir / 'llm' / 'round_0.md'}`, then run `{check_cmd}` and follow `{ldir / 'FIX.md'}`.\n")
         (ldir / "TASK.md").write_text(task, encoding="utf-8")
-        log(f"[{unit}] agent task -> {ldir / 'TASK.md'}")
+        log(f"[{unit}] agent task -> {ldir / 'TASK.md'}" + (" (+ checked draft round_0.md)" if make_draft else ""))
+        if make_draft:
+            return run_unit(out, unit, "check", font_table, requirement=requirement, with_motion=with_motion,
+                            project=project, log=log)
         return None
 
     if mode == "check":

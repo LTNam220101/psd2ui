@@ -213,3 +213,41 @@ def test_cache_renders_only_new_jobs_and_invalidates_on_psd_change(tmp_path):
     os.utime(psd, ns=(1, 1))                                        # PSD changed -> everything stale
     list(cached_render(fake_render, RenderCache(tmp_path, psd, "photoshop"), jobs))
     assert calls == [2, 1, 3]
+
+
+# ------------------------------------------------------------------ draft layout
+
+def _img(i, x, y, w=100, h=50):
+    return {"type": "image", "id": f"i{i}", "file": f"assets/i{i}.png", "box": [x, y, w, h], "z": i}
+
+
+def test_draft_turns_evenly_spaced_siblings_into_flex_and_keeps_exact_boxes():
+    from psd2ui import draft
+    row = {"type": "group", "id": "g1", "name": "Tabs", "box": [10, 20, 340, 50],
+           "children": [_img(1, 130, 20), _img(2, 10, 20), _img(3, 250, 20)]}   # out of order, 20 px gaps
+    lone = _img(4, 600, 500, 80, 80)
+    manifest = {"size": [1920, 1080], "tree": [row, lone]}
+    html, css, _ = draft.build(manifest, {}, {}, "u")
+    assert "display: flex; flex-direction: row; gap: 20px;" in css
+    assert html.index('class="i2"') < html.index('class="i1"') < html.index('class="i3"')  # DOM in visual order
+    assert ".i4 { position: absolute; left: 600px; top: 500px; width: 80px; height: 80px;" in css
+
+
+def test_draft_applies_mapping_fields_lists_and_motion():
+    from psd2ui import draft
+    items = [_img(i, 10 + 120 * i, 0) for i in range(3)]
+    manifest = {"size": [1920, 1080], "tree": [{"type": "group", "id": "g9", "name": "Rewards",
+                                                  "box": [10, 0, 340, 50], "children": items}]}
+    mp = {"lists": {"u": [{"field": "rewards", "elements": ["i0", "i1", "i2"]}]},
+          "animations": {"u": {"g9": {"preset": "float", "trigger": "idle", "delay": 0.3}}}}
+    html, css, _ = draft.build(manifest, {}, mp, "u")
+    assert 'data-list="rewards"' in html and 'data-anim="float"' in html
+    assert "@keyframes float" in css and "animation-delay: 0.3s" in css
+
+
+def test_text_without_font_file_is_centred_on_its_ink_box():
+    from psd2ui import draft
+    n = {"type": "text", "content": "Hi", "box": [100, 200, 40, 20], "font_postscript": "Nope-Bold",
+         "css": {"font-size": "20px", "line-height": "30px", "text-align": "left"}}
+    box, _ = draft.line_box(n, {})
+    assert box[1] == 200 + 10 - 15 and box[3] == 30

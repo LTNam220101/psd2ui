@@ -55,8 +55,8 @@ psd2ui assets  DESIGN.psd --out design/event --prefix event_ [--format webp]
 psd2ui map     design/event                 # -> MAPPING_TASK.md; agent writes design/event/mapping.json
 psd2ui map     design/event --check         # validate; if it lists split layers:
 psd2ui assets  DESIGN.psd --out design/event --prefix event_   # re-cut with the split
-psd2ui layout  design/event --project .     # -> <unit>/layout/TASK.md; agent writes layout/llm/round_0.md
-psd2ui layout  design/event --project . --check [--unit NAME]  # render + diff -> FIX.md; repeat with round_1.md…
+psd2ui layout  design/event --project .     # -> TASK.md + generated draft round_0.md, already checked -> FIX.md
+psd2ui layout  design/event --project . --check [--unit NAME]  # agent improves into round_1.md…, re-check
 psd2ui react   design/event                 # component names from mapping.json (or --name unit=Name)
 psd2ui install design/event --project . [--force]
 psd2ui verify  --ref design/event/<unit>/reference.png --url http://localhost:5173/ --spec design/event/spec.json
@@ -152,6 +152,28 @@ The PSD is static, so motion comes from a fixed preset set (`psd2ui/motion.py`):
 Text styles are exact from the PSD engine data (size × transform, leading, tracking, caps, colour
 including group Color Overlays; drop shadow / stroke / glow / gradient overlay → CSS). With `--project`,
 font families/weights come from the project's `@font-face` rules and preview uses the same font files.
+
+## Draft layout
+
+`layout` (agent mode) writes `layout/llm/round_0.md` itself and checks it, so the agent starts from a page that
+already matches the PSD instead of copying numbers by hand (`--no-draft` to skip):
+
+- exact boxes; PSD groups become nested containers; evenly spaced equal siblings become flex rows/columns
+- text line boxes computed back from the PSD ink box with the font's real metrics (fontTools: ascent/descent,
+  glyph bounds of the actual characters, mixed-size runs as spans). Needs the font files (`--project`).
+- mapping `data-field` / `data-list` / motion presets applied
+
+Measured on 3 PSDs (10 units, 89 texts, fonts from FCM.challenge): 0 text issues, pixel mismatch 0–4.2 %, 12–27 s
+per PSD, no tokens. Popup units (`role` modal/alert) get no draft yet (they need the Modal/sweetalert skeleton).
+
+## Speed and regression
+
+- Render cache `<out>/.cache/render`: re-running `assets` renders only new/changed jobs (1STFCM_WEBPHASE3: cold 27 s,
+  re-run 1 s, after an 11-layer split 13/27 jobs rendered).
+- `psd2ui bench A.psd … [--save-baseline F | --baseline F]`: per-stage timings and a reconstruction check (assets
+  pasted back vs the Photoshop reference, text masked); exits 1 on regression. `bench/baseline.json` holds 8 PSDs.
+- Long Photoshop runs print progress; no new render for `PSD2UI_PS_STALL` s (default 300) is reported as a hang.
+- `uv run --group dev pytest` runs the unit tests.
 
 ## Accuracy notes
 

@@ -110,12 +110,20 @@ def targets_from_manifest(manifest: dict, font_table: dict | None = None) -> tup
                 regions.append({"id": n.get("id") or f"#{n['psd']}", "name": n.get("name", n["type"]), "box": n["box"]})
             if n["type"] == "text":
                 c = n["css"]
-                texts.append({"psd": n["psd"], "content": n["content"], "box": n["box"],
-                              "size": float(c["font-size"].rstrip("px")),
-                              "color": None if c.get("color") == "transparent" else c.get("color"),
-                              "family": (fonts.lookup(font_table, n["font_postscript"])[0]["family"] if font_table
-                                         else c.get("font-family", "")),
-                              "align": c.get("text-align", "left")})
+                t = {"psd": n["psd"], "content": n["content"], "box": n["box"],
+                     "size": float(c["font-size"].rstrip("px")),
+                     "color": None if c.get("color") == "transparent" else c.get("color"),
+                     "family": (fonts.lookup(font_table, n["font_postscript"])[0]["family"] if font_table
+                                else c.get("font-family", "")),
+                     "align": c.get("text-align", "left")}
+                if font_table:  # lets the check compare ink with ink instead of line-box centre with ink centre
+                    from . import draft
+                    t["metrics"] = draft.ink_metrics(n, font_table, strut=False)
+                    t["multiline"] = sum(1 for ln in n["content"].split("\n") if ln.strip()) > 1
+                if n.get("runs"):  # mixed sizes in one layer ('X' 32 px + '50' 51 px): any run size is right
+                    t["sizes"] = sorted({round(float(r["size"]), 2) for r in n["runs"]})
+                    t["colors"] = sorted({r["color"] for r in n["runs"] if r.get("color")})
+                texts.append(t)
             walk(n.get("children", []))
     walk(manifest["tree"])
     return texts, regions
@@ -251,26 +259,42 @@ def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict
         d = max(cands, key=lambda c: (c["depth"], -c["w"] * c["h"]))
         size = t["size"]
         row["size"] = f"{d['fontSize']:.1f} / {size:.1f}"
-        if abs(d["fontSize"] - size) > max(1.0, size * 0.03):
+        if all(abs(d["fontSize"] - s) > max(1.0, s * 0.03) for s in t.get("sizes") or [size]):
             row["issues"].append(f"font-size {d['fontSize']:.1f}px, PSD {size:.1f}px")
         got = css_hex(d["fill"]) or css_hex(d["color"])
-        if t["color"] and got and hex_dist(t["color"], got) > 24:
+        if (t["color"] and got and hex_dist(t["color"], got) > 24
+                and all(hex_dist(c2, got) > 24 for c2 in t.get("colors", []))):
             row["issues"].append(f"color {got}, PSD {t['color']}")
         fam = str(t["family"]).lower().replace(" ", "")
         if fam and fam not in d["fontFamily"].lower().replace(" ", "").replace('"', ""):
             row["issues"].append(f"font-family '{d['fontFamily']}', PSD {t['family']}")
         x, y, w, h = t["box"]
-        if t["align"] == "center":
-            dx = (d["x"] + d["w"] / 2) - (x + w / 2)
-        elif t["align"] == "right":
-            dx = (d["x"] + d["w"]) - (x + w)
+        m = t.get("metrics")
+        if m:  # DOM range rect = font content area of the first line; place the ink inside it like the font does
+            ink_top = d["y"] + (m["ascent"] - m["ink_top"])
+            dy = ink_top - y
+            if t["align"] == "center":
+                dx = ((d["x"] + d["w"] / 2) - (x + w / 2) if t.get("multiline")
+                      else (d["x"] + (m["ink_left"] + m["ink_right"]) / 2) - (x + w / 2))
+            elif t["align"] == "right":
+                dx = (d["x"] + d["w"]) - (x + w) if t.get("multiline") else (d["x"] + m["ink_right"]) - (x + w)
+            else:
+                dx = (d["x"] + m["ink_left"]) - x
+            how = "ink top / ink edge, font metrics"
         else:
-            dx = d["x"] - x
-        dy = (d["y"] + d["h"] / 2) - (y + h / 2)
+            if t["align"] == "center":
+                dx = (d["x"] + d["w"] / 2) - (x + w / 2)
+            elif t["align"] == "right":
+                dx = (d["x"] + d["w"]) - (x + w)
+            else:
+                dx = d["x"] - x
+            dy = (d["y"] + d["h"] / 2) - (y + h / 2)
+            how = f"{t['align']} edge / vertical centre, no font file"
         row["dx"], row["dy"] = round(dx, 1), round(dy, 1)
-        tol = max(tol_px, size * 0.12)
-        if abs(dx) > tol or abs(dy) > tol:
-            row["issues"].append(f"offset dx={dx:+.0f} dy={dy:+.0f}px ({t['align']} edge / vertical centre)")
+        tol = max(tol_px, size * 0.12) if not m else max(tol_px, size * 0.06)
+        tol_x = max(tol, w * 0.01) if m else tol  # kerning is not modelled: ~1% of a long line
+        if abs(dx) > tol_x or abs(dy) > tol:
+            row["issues"].append(f"offset dx={dx:+.0f} dy={dy:+.0f}px ({how})")
         if partial:
             row["issues"].append("matched inside a longer text")
         rows.append(row)

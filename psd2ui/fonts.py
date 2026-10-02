@@ -10,13 +10,72 @@ Fonts not found fall back to a guess from the PostScript name and are reported a
 from __future__ import annotations
 
 import re
+import unicodedata
+from functools import lru_cache
 from pathlib import Path
 
+from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
 
 from . import psd as P
 
 FONT_EXT = {".ttf", ".otf", ".woff", ".woff2"}
+
+
+@lru_cache(maxsize=32)
+def _font(path: str):
+    f = TTFont(path, fontNumber=0)
+    upm = f["head"].unitsPerEm
+    os2, hhea = f["OS/2"], f["hhea"]
+    if os2.fsSelection & (1 << 7):  # USE_TYPO_METRICS: browsers take the typo metrics
+        asc, desc = os2.sTypoAscender, -os2.sTypoDescender
+    else:                           # Chrome on macOS uses hhea otherwise
+        asc, desc = hhea.ascent, -hhea.descent
+    return f, f.getGlyphSet(), f.getBestCmap(), upm, asc, desc
+
+
+def runs_metrics(runs: list[tuple[str, str, float, float]]) -> dict | None:
+    """Ink/line metrics of one line made of styled runs [(font file, text, size px, letter-spacing px)], in px.
+    ascent: tallest content-area ascent (top of a DOM text range sits that far above the baseline);
+    adm: max(ascent - descent) over the runs (decides where the baseline sits in a CSS line box:
+    baseline = line top + (line-height + adm) / 2); ink_top/ink_bottom: highest/lowest ink vs the baseline;
+    ink_left/ink_right: ink extent from the line start; advance: CSS width (letter-spacing after every character).
+    None when a character has no glyph or a font cannot be read. Kerning is ignored (1-2 px per pair)."""
+    x, l, r, top, bottom, ascent, adm = 0.0, None, None, None, None, 0.0, None
+    for path, text, size, ls in runs:
+        try:
+            f, gs, cmap, upm, asc, desc = _font(path)
+        except Exception:
+            return None
+        s = size / upm
+        ascent = max(ascent, asc * s)
+        adm = (asc - desc) * s if adm is None else max(adm, (asc - desc) * s)
+        for ch in unicodedata.normalize("NFC", text):
+            codes = [ord(ch)] if ord(ch) in cmap else [ord(c) for c in unicodedata.normalize("NFD", ch)]
+            for code in codes:
+                g = cmap.get(code)
+                if g is None:
+                    return None
+                pen = BoundsPen(gs)
+                gs[g].draw(pen)
+                if pen.bounds:
+                    x0, y0, x1, y1 = pen.bounds
+                    l = x + x0 * s if l is None else min(l, x + x0 * s)
+                    r = x + x1 * s if r is None else max(r, x + x1 * s)
+                    top = y1 * s if top is None else max(top, y1 * s)
+                    bottom = y0 * s if bottom is None else min(bottom, y0 * s)
+                adv = f["hmtx"][g][0] * s
+                if adv or not unicodedata.combining(chr(code)):
+                    x += adv + ls
+    if l is None:
+        return None
+    return {"ascent": ascent, "adm": adm, "ink_left": l, "ink_right": r, "ink_top": top, "ink_bottom": bottom,
+            "advance": x}
+
+
+def line_metrics(path: str, line: str, size: float, letter_spacing: float = 0.0) -> dict | None:
+    """runs_metrics for a line in a single style."""
+    return runs_metrics([(path, line, size, letter_spacing)])
 
 
 def _names(path: Path) -> dict | None:
