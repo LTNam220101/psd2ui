@@ -1,187 +1,230 @@
 ---
 name: create-ui
 description: >-
-  Use when given a PSD design (or design assets) and asked to build a new UI feature or screen in this React project. Follows Claude's structured workflow: Read REQUIREMENT.md, generate CSS, analyze & plan, implement persistent header first, then implement pages one by one with modular feature components and px2res. Hardcoded text, no API integration yet.
+  Use when given a PSD design (or design assets) and asked to build a new UI feature, screen or event site in this
+  React project. Runs the psd2ui pipeline: exact Photoshop asset export, PSD layer/text spec, REQUIREMENT.md ↔ design
+  mapping, a generated and pre-checked Flexbox/Grid layout that you refine, React + SCSS (px2res), project Modal /
+  showSuccess / showError / showConfirm popups, verified against the PSD render. Hardcoded text, no API integration yet.
 ---
 
 # create-ui
 
 ## Overview
 
-Build a new UI from design assets (or PSD) in a structured order: CSS first, then routes/components breakdown, then persistent header, then each page one by one. Always use hardcoded text — no API calls at this stage.
+PSD → UI is automated by the `psd2ui` CLI (`~/Desktop/DEF`, see its README). It exports every asset with Photoshop's
+own renderer, reads exact coordinates and text styles from the PSD layer tree, maps the design to REQUIREMENT.md,
+**generates a first layout that already matches the PSD** (exact boxes, text placed with the real font metrics) and
+diffs every layout against the PSD render. **You are the model**: the CLI writes task files (`MAPPING_TASK.md`,
+`layout/TASK.md`, `layout/FIX.md`), you write the answers, `--check` verifies them. No API key is needed; never pass
+`--model` unless the user asks for an unattended API run.
+
+Never eyeball measurements from a screenshot or a PNG export: every number comes from `spec.json` /
+`manifest.json` / the generated draft, and "done" means the verify report is clean. Always hardcoded text, no API calls.
+
+Run the CLI from the project root:
+
+```bash
+P2U="uv run --project $HOME/Desktop/DEF psd2ui"
+```
 
 ## Workflow
 
 ```dot
 digraph create_ui {
-  "Receive assets / PSD" -> "Step 0: Read REQUIREMENT.md";
-  "Step 0: Read REQUIREMENT.md" -> "Step 1: Export Assets & generate-css";
-  "Step 1: Export Assets & generate-css" -> "Step 2: Analyze & Plan";
-  "Step 2: Analyze & Plan" -> "Step 3: Implement Header";
-  "Step 3: Implement Header" -> "Step 4: Implement Pages (one by one)";
+  "Step 0: Read REQUIREMENT.md" -> "Step 1: extract + assets";
+  "Step 1: extract + assets" -> "Step 2: map requirement";
+  "Step 2: map requirement" -> "Step 1: extract + assets" [label="split layers"];
+  "Step 2: map requirement" -> "Step 3: plan + review with user";
+  "Step 3: plan + review with user" -> "Step 4: layout (draft -> refine, --check)";
+  "Step 4: layout (draft -> refine, --check)" -> "Step 4: layout (draft -> refine, --check)" [label="FIX.md"];
+  "Step 4: layout (draft -> refine, --check)" -> "Step 5: react + install + generate-css";
+  "Step 5: react + install + generate-css" -> "Step 6: header first, then pages, verify";
+  "Step 6: header first, then pages, verify" -> "Step 6: header first, then pages, verify" [label="fix until clean"];
 }
 ```
 
 ## Step 0 — Read REQUIREMENT.md
 
-If `REQUIREMENT.md` exists in the project root, read it before doing anything else. Extract:
+If `REQUIREMENT.md` (create-requirement skill) exists in the project root, read it before anything else. If it does
+not, ask whether there are requirement sources (Google Sheets / Figma) and run create-requirement first; otherwise
+proceed and note the absence in the Step 3 plan. Extract:
 - **Feature overview** — what the screen/event/feature does.
-- **Site architecture** — determine if this is a new standalone event replacing the previous event (e.g. Birthday replacing EPL). If so, it must be mounted directly at the root route `/` in `src/App.tsx`, and old obsolete pages/routes must be cleaned up rather than creating an arbitrary subroute (e.g. do NOT bury under `/sinh-nhat`).
-- **Screens & states** — list of screens/tabs, their purpose, and all UI states (normal, active, locked, claimed, empty, loading).
-- **UX & interaction mechanics** — strictly follow the interaction model specified:
-  - *Instagram / Facebook Story slideshow*: segment progress bar at top, tap left zone (prev) / tap right zone (next), auto-advance timer. **Do NOT invent arbitrary pagination buttons** (like "Trước", "Tiếp", "Tổng kết") that do not exist in the design.
-  - *Continuous timeline / milestone ribbon*: if a journey or milestone track spans multiple segments (`G1`, `G2`, `G3`) connected by track lines (`l1`, `l2`, `l3`), build it as **1 single continuous horizontal strip ("1 dải UI dài")** with smooth drag-to-scroll, mouse wheel, and navigation arrows. **Do NOT split into separate clickable screens**.
-  - *Minigames / spins*: implement interaction canvas/actions as specified.
-- **Functional requirements & business rules** — rules that affect UI behavior (conditions to claim, streak count, open dates).
-- **Open questions** — flag these to the user before implementing.
+- **Site architecture** — is this a new standalone event replacing the previous one (e.g. Birthday replacing EPL)? Then
+  it is mounted directly at `/` in `src/App.tsx` and the obsolete event pages/routes are cleaned up — never buried under
+  an arbitrary subroute (e.g. NOT `/sinh-nhat`).
+- **Screens & states** — every screen/tab, its purpose, all UI states (normal, active, locked, claimed, empty, loading).
+- **UX & interaction mechanics** — follow the specified model strictly:
+  - *Instagram / Facebook Story slideshow*: segment progress bar on top, tap left zone (prev) / right zone (next),
+    auto-advance timer. **Do NOT invent pagination buttons** ("Trước", "Tiếp", "Tổng kết") that are not in the design.
+  - *Continuous timeline / milestone ribbon*: segments (`G1`, `G2`, `G3`) joined by track lines (`l1`, `l2`, `l3`) are
+    **one continuous horizontal strip ("1 dải UI dài")** with drag-to-scroll, mouse wheel and arrow navigation —
+    **never separate clickable screens**.
+  - *Minigames / spins*: implement the interaction as specified.
+- **Functional requirements & business rules** — conditions to claim, streaks, open dates, disabled states.
+- **Open questions** — flag them to the user before implementing.
 
-Use this context throughout Steps 2–4 to ensure hardcoded text, layout, and component states match the actual business requirements — not just visual mockups.
+## Step 1 — Extract and export
 
-**If REQUIREMENT.md does not exist**, proceed without it and note the absence in the Step 2 plan.
-
-## Step 1 — Export Assets & Run generate-css
-
-1. **Asset Export (if starting from a PSD)**:
-   - If a PSD is provided, export layer assets to `public/images/` using `psd2ui` or Photoshop MCP:
-     ```bash
-     uv run --project $HOME/Desktop/DEF psd2ui extract <design.psd> --out design/<event>
-     uv run --project $HOME/Desktop/DEF psd2ui assets  <design.psd> --out design/<event> --prefix <event>_
-     ```
-   - Copy exported images into `public/images/`.
-   - Ensure the global event background (e.g. `bday_bg.jpg`) is identified and placed in `public/images/`.
-
-2. **Run generate-css**:
-   - Run the project script to scan all image assets and generate CSS utility classes in `src/styles/Base.module.scss`:
-     ```bash
-     npm run generate-css
-     # or: bun run generate-css / node tools/style
-     ```
-   - Each image asset gets a utility class with the `px2res` mixin pattern:
-     ```scss
-     .bg-example {
-       @include px2res(width, 1920);
-       @include px2res(height, 1080);
-       background: url(/images/example.png);
-       background-size: 100% 100%;
-     }
-     ```
-   - **Do not proceed to Step 2 until `Base.module.scss` is updated and saved.**
-
-## Step 2 — Analyze & Plan
-
-Study the reference images and PSD specifications carefully.
-
-### Measuring with Photoshop MCP or PSD Spec
-- **If Photoshop MCP is connected**, use tools for exact measurements:
-  - `mcp__photoshop__list_layers` → map layer IDs to names
-  - `mcp__photoshop__get_layer_properties` → get exact bounds (`left`, `top`, `width`, `height`)
-  - `mcp__photoshop__measure_distance` → get gap/margin between layers
-- **If PSD spec was extracted**, read exact coordinates, dimensions, font sizes, colors, and layer bounds from `design/<event>/spec.json` and `<unit>/manifest.json`. Never eyeball numbers from screenshots.
-
-### Output a Written Plan Covering:
-1. **Routes & Site Structure**:
-   - State whether the new event replaces `/` in `src/App.tsx` or adds a subroute.
-   - List every route/tab (e.g. `/` for Story, `/challenge`, `/milestone`, `/game`).
-2. **Shared Components & Layout**:
-   - Persistent Header: Logo, navigation tabs, user info, rules & history buttons.
-   - Global Background: Identify root background (`bday_bg.jpg`) to be placed on `body` (`_base.scss`) and root stage (`Home/Style.module.scss`).
-   - Modals: Content popups (`ModalRules`, `ModalHistory`, `ModalMission`) and alerts (`showSuccess`, `showError`).
-3. **Page-Specific Components & Feature Breakdown**:
-   - Break down each page into modular components under `src/components/feature/<FeatureName>/`.
-   - Note specific interaction mechanics (e.g. Story progress, continuous ribbon strip, drag-to-scroll).
-4. **Key Measurements & Spacing**:
-   - Dimensions, padding, gaps, and z-index hierarchy.
-
-Present the plan to the user and get confirmation before coding.
-
-## Step 3 — Implement Header First
-
-Implement the persistent header first since all pages and navigation depend on it.
-
-- **Stacking Context & z-index**:
-  - The header must remain visible and accessible on top of ALL tabs at all times.
-  - Wrap in `<header className={style.header}>` with `z-index: 500; pointer-events: auto;` (or equivalent high z-index).
-  - Child elements (Logo, Nav tabs, Buttons) must have high z-index (`z-index: 501`).
-- **Asset Classes & Styling**:
-  - Use classes from `Base.module.scss` for icons and backgrounds.
-  - Active tab state using `NavLink` or active class toggle.
-  - All text is hardcoded (Vietnamese or English as shown in reference).
-- **Triggers**:
-  - Open rules and history modals via store flags (e.g. `updateState('modalRulesStatus', true)`).
-  - No onClick handlers that call APIs — use placeholders or modal open triggers.
-- **Wire into layout**:
-  - Wire into `src/layouts/Header.tsx` (or `src/layouts/MainLayout.tsx`).
-- **Verify**: Confirm the header renders cleanly before starting page implementations.
-
-## Step 4 — Implement Pages (one by one)
-
-Implement each page in the order listed in the Step 2 plan. For each page:
-
-1. **Create the page container**:
-   - Under `src/pages/<PageName>/index.tsx` and `src/pages/<PageName>/Style.module.scss`.
-   - **CRITICAL**: The `.stage` or root container of child pages/tabs MUST have `background: transparent;`.
-   - Never set an opaque `background: #000000;` on child `.stage` elements, as it blacks out the global site background.
-   - Child page backdrops (e.g. spin field backdrop) must have `z-index: 1`, keeping them strictly below the header (`z-index: 500`).
-2. **Create modular feature subcomponents**:
-   - Under `src/components/feature/<FeatureName>/` (one component per file).
-   - Examples:
-     - `src/components/feature/Rewind/RewindStory.tsx` + `RewindProgress.tsx` + slide components
-     - `src/components/feature/Milestone/MilestoneTrack.tsx` + `MilestoneTrack.module.scss`
-     - `src/components/feature/Challenge/DailySpin.tsx` + `StreakTrack.tsx`
-3. **Add route in `src/App.tsx`**:
-   - Mount under `MainLayout` or root router.
-4. **Use hardcoded data arrays**:
-   - Model lists, cards, milestone tracks with local hardcoded arrays + `.map()`.
-   - Mark API integration spots with `// TODO: replace with API`.
-5. **Verify and test**:
-   - Confirm the page renders without errors and interactions work before proceeding to the next page.
-
-## Measuring with Photoshop MCP
-
-When Photoshop is connected (`mcp__photoshop__get_document_info` returns successfully), always prefer measured values over visual estimates.
-
-| Need | Tool | Key fields |
-|---|---|---|
-| Layer list + IDs | `list_layers` | `id`, `name`, `bounds` |
-| Position & size | `get_layer_properties` | `bounds.left/top/width/height` |
-| Gap between two layers | `measure_distance` | `horizontal_gap`, `vertical_gap`, `margin` |
-
-**Overlapping layers:** `measure_distance` returns negative gaps + a `margin` object — use `margin.left/top/right/bottom` for the inset distances.
-
-Convert all measured px values to `px2res` calls in SCSS:
-```scss
-// measured: left=734, top=355, width=424, height=421
-.giftbox {
-  @include px2res(left, 734);
-  @include px2res(top, 355);
-  @include px2res(width, 424);
-  @include px2res(height, 421);
-}
+```bash
+$P2U extract <design.psd> --out design/<event>
+$P2U assets  <design.psd> --out design/<event> --prefix <event>_
 ```
+
+- Photoshop must be installed; the CLI drives it itself (no plugin/MCP) and never modifies the user's open document.
+  If it reports that Photoshop is not responding, a dialog is open in Photoshop or another script is running.
+- Read `design/<event>/<screen>/spec.md` (layer tree, `#id`s, text styles) and look at `reference.png` + `sections/`.
+- Each `design/<event>/<unit>/manifest.json` is one component: the screen, plus every large hidden group (popups, other
+  tabs/pages) as its own unit with its own `reference.png`.
+- `--prefix` keeps generic names (`bg`, `user`, `art`) from clashing with existing `public/images`. Re-running
+  `assets` is cheap: only new/changed renders go to Photoshop.
+
+## Step 2 — Map the requirement to the design
+
+```bash
+$P2U map design/<event>            # writes design/<event>/MAPPING_TASK.md
+```
+
+Read MAPPING_TASK.md, open every unit's reference image, and write `design/<event>/mapping.json`:
+- `units`: component names, route, `role`:
+  - `screen` / `tab` / `page` → a page component;
+  - `modal` (content popup: rules, history, missions, reward lists) → the project's `<Modal>`, component `Modal<Name>`;
+  - `alert` + `alert_type` success|error|confirm (claim success, error, login required, confirm) →
+    `showSuccess` / `showError` / `showConfirm`;
+  - `trigger` for popups/tabs (what opens them).
+- `elements` (`field`): content that comes from data (user name, counters, dates, rewards, progress, statuses).
+- `lists`: instances of one repeated item (missions, rewards, ranking rows, story slides, milestone nodes).
+- `split`: dynamic/interactive things merged into a bigger artwork (the task lists the inner layer ids), plus
+  decorations that must move on their own. Use `{"id": <layer>, "name": "reward"}`.
+- `animations`: the motion plan (presets + role defaults are listed in the task); requirement effects first.
+
+```bash
+$P2U map design/<event> --check    # validates ids/presets/roles, prints questions
+```
+
+If `split` is not empty, re-run Step 1's `assets`, then `map --check` again and add the newly cut images
+(e.g. `<event>_reward_2`) to `elements` / `lists` / `animations`.
+
+## Step 3 — Plan and review with the user
+
+Write a plan and get confirmation before Step 4:
+1. **Routes & site structure** — does the event replace `/` (and which obsolete code goes), every route/tab
+   (e.g. `/` Story, `/challenge`, `/milestone`, `/game`).
+2. **Shared layout** — persistent header (logo, nav tabs, user info, rules/history buttons), the global event
+   background (goes on the root: `#main-body` / `body` in `_base.scss`), modals and alerts from the mapping.
+3. **Per page** — components under `src/components/feature/<Feature>/`, interaction mechanics (Story, continuous ribbon,
+   drag-to-scroll, spins), dynamic fields and lists, motion plan.
+4. **From the pipeline** — per unit: images / HTML texts / CSS boxes / SVGs, missing fonts, manifest warnings (blend
+   modes), and the mapping `questions` (design ↔ requirement gaps). Stylised titles that must stay images → `title_`
+   layer prefix + re-run `assets`.
+
+## Step 4 — Layout (generated draft → you refine)
+
+```bash
+$P2U layout design/<event> --project .
+```
+
+For every screen unit this writes `layout/TASK.md` **and a generated draft `layout/llm/round_0.md`, already checked**
+(`layout/FIX.md`, `verify_r0/`): exact boxes, PSD groups as containers, evenly spaced rows/columns as flex, text placed
+with the font's real metrics, `data-field` / `data-list` / motion from the mapping. It typically has 0 text issues and a
+few % pixel mismatch (anti-aliasing). Your job is the structure, not the numbers:
+- semantic BEM names and components; flex/grid for real rows, columns and lists (keep `data-list` items identical);
+- `<button>` / `<a>` for interactive things; the continuous ribbon as one horizontal strip, Story slides as a list;
+- keep measured positions (copy numbers from the draft, never re-estimate).
+
+Write the improved version to `layout/llm/round_1.md` and check it:
+
+```bash
+$P2U layout design/<event> --project . --check --motion --unit <unit>
+```
+
+Read `FIX.md`, `verify_r<n>/compare.png`, `regions/*.png` and the motion sheet `motion.png`; write the next round and
+`--check` again until every text is `ok`, no motion problem is listed and the remaining mismatch is anti-aliasing /
+missing fonts. Popup units (`modal` / `alert`) get no draft: write them from TASK.md, which prescribes the exact
+`<Modal>` / sweetalert DOM skeleton. `--no-motion` only if the user wants a static page.
+
+## Step 5 — React + install
+
+```bash
+$P2U react   design/<event>              # component names from mapping.json
+$P2U install design/<event> --project .
+npm run generate-css                      # or: bun run generate-css / node tools/style
+```
+
+- Pages → `src/pages/<Component>/` (`index.tsx` + `Style.module.scss`, px2res). Assets → `public/images/` (existing
+  files are kept unless `--force`).
+- Modals → `src/components/Modal/Modal<Name>.tsx` (wraps the project's `<Modal>`).
+- Popup styles (modal + alert) → a `// psd2ui:<unit>` block in `src/styles/base/_modal.scss`, replaced on re-install.
+- Alerts → `design/<event>/react/alerts/<unit>.md` holds the exact `showSuccess/showError/showConfirm(...)` call.
+- Mapped `field` / `list` elements carry `{/* TODO: replace with API: … */}`.
+- `generate-css` refreshes `Base.module.scss` with the new images.
+
+## Step 6 — Wire into the app: header first, then pages, then verify
+
+1. **Header first** (every page depends on it): move the generated header/menu into `src/layouts/Header.tsx` (or
+   `MainLayout.tsx`) once instead of keeping a copy per page. Wrap it in `<header>` with `z-index: 500;
+   pointer-events: auto;`, its children `z-index: 501`; active tab via `NavLink` or an active class; rules/history open
+   via store flags (`updateState('modalRulesStatus', true)`), never API calls. Confirm it renders and switches tabs.
+2. **Global background**: the event background goes on the root (`#main-body` / `body` in `_base.scss`). Every page and
+   tab `.stage` uses `background: transparent` — remove the generated `.stage` background image from child pages; child
+   backdrops (e.g. a spin field) stay at `z-index: 1`, below the header.
+3. **Routes**: add them in `src/App.tsx` under `MainLayout`; a replacing event is mounted at `/` and the obsolete event
+   pages/routes are removed.
+4. **Pages one by one**: split into components under `src/components/feature/<Feature>/` (one component per file,
+   keeping the generated class names and SCSS); turn each `data-list` block into a hardcoded array + `.map()` and each
+   `field` TODO into a value from that array (keep the `// TODO: replace with API` markers). Build continuous ribbons as
+   one strip (`overflow-x: auto`, drag, wheel, arrows) and Story slideshows with progress bars + tap zones.
+5. **Popups**: add each modal's `modal<Name>Status?: boolean` flag to `src/store/index.ts`, render `<Modal<Name> />` once
+   where the existing modals (e.g. `ModalRules`) are rendered, open it from the mapping `trigger`. Paste each alert's
+   `show…()` call where the action happens. Frame changes that belong to every popup (frame background, title bar,
+   close button, buttons) move from the psd2ui block into the base `.ReactModal__Content` / `.swal2-popup` rules.
+6. **Verify the running app** against the PSD, page by page, before moving to the next one:
+
+```bash
+$P2U verify --ref design/<event>/<screen>/reference.png --url http://localhost:5173/<route> \
+    --spec design/<event>/spec.json [--click "<selector>"]
+```
+
+Popup/state units: open them with `--click` and compare against `design/<event>/<unit>/reference.png` with
+`--manifest design/<event>/<unit>/manifest.json --project .` (popup elements only). The reference is the popup on black
+while the app dims the page behind it: judge the popup area and the text table, not the overall percentage. Do not move
+on while the report lists text issues or a layer with unexplained mismatch (dynamic data and animation are explained).
 
 ## Rules
 
-- **No API calls.** Hardcoded JSON/arrays; mark integration spots with `// TODO: replace with API`.
-- **Preserve Site Background.** Global background belongs to root layout/body (`_base.scss` and `Home/.stage`). All subcomponents and child tabs must use `background: transparent;` on `.stage` (never solid `#000000`).
-- **Header Always On Top.** Persistent header must have high z-index (`z-index: 500+`). Child screen backgrounds must stay at `z-index: 1`, preventing navigation from being obscured.
-- **Continuous Ribbons.** Multi-segment milestone/timeline tracks (`G1`, `G2`, `G3` with `l1`, `l2`, `l3`) must be built as **1 continuous horizontal scroll strip** (`overflow-x: auto;`, drag-to-scroll, wheel scroll, arrow navigation), NOT fragmented click-to-swap screens.
-- **Strict Interaction Fidelity.** Follow `REQUIREMENT.md` interaction models strictly (e.g. Story progress bars + tap zones). Never invent artificial controls (like "Trước", "Tiếp", "Tổng kết" buttons) that do not exist in the design.
-- **Mount at Root `/` When Replacing Events.** When building an event site that replaces the previous event, mount at `/` in `src/App.tsx` and retire obsolete event code; never bury the new event under an arbitrary subroute.
-- **CSS via modules.** Never use inline styles for layout; use `*.module.scss` with `@include px2res(prop, N)`.
-- **One component per file.** Keep components modular under `src/components/feature/<FeatureName>/`.
-- **Image assets must exist.** Never reference an image path that isn't in `public/images/`.
+- **No API calls.** Hardcoded arrays; mark integration spots with `// TODO: replace with API`.
+- **Numbers come from the pipeline.** Positions/sizes from the draft / `manifest.json`, text styles from its `css`.
+  Never estimate from a screenshot.
+- **Preserve the site background.** Global background on the root layout/body; every child page/tab `.stage` is
+  `background: transparent` (never a solid colour).
+- **Header always on top.** Persistent header `z-index: 500+`; child screen backgrounds `z-index: 1`.
+- **Continuous ribbons.** Multi-segment milestone/timeline tracks are one continuous horizontal scroll strip, not
+  click-to-swap screens.
+- **Strict interaction fidelity.** Follow REQUIREMENT.md interaction models; never invent controls that are not in
+  the design.
+- **Mount at `/` when replacing an event**, and retire the obsolete event code.
+- **Popups use the project's components.** Content popups → `<Modal>` (`src/components/Modal/Modal.tsx`), notifications
+  → `showSuccess` / `showError` / `showConfirm` (`src/lib/alert.ts`); styled only in `src/styles/base/_modal.scss`.
+  Never a page or a new modal library.
+- **CSS via modules for pages**, `@include px2res(prop, N)` for sizes (the react stage already does this); no inline
+  layout styles. Class selectors only — tag selectors in a CSS module leak to the whole app.
+- **One component per file**, under `src/components/feature/<Feature>/`.
+- **Image assets must exist** in `public/images/` — installed by the pipeline, not exported by hand.
 
-## Common Mistakes
+## Common mistakes
 
 | Mistake | Fix |
 |---|---|
-| Skipping `generate-css` and hardcoding image paths | Always run `npm run generate-css` first so classes exist in `Base.module.scss` |
-| Subcomponents hiding global background | Remove `background: #000000;` on subcomponent `.stage`; use `background: transparent;` |
-| Child screen background covering header | Wrap header in `<header>` with `z-index: 500;`, set child `.screen-bg` to `z-index: 1` |
-| Splitting continuous ribbon into separate screens | Build as 1 continuous horizontal strip (~4000-5000px) with scroll/drag and arrow navigation |
-| Inventing artificial pagination buttons ("Trước", "Tiếp") | Follow `REQUIREMENT.md` UX (Instagram Story top progress bars + tap left/right zones) |
-| Putting a new event under an arbitrary subroute like `/sinh-nhat` | Mount directly at root `/` in `src/App.tsx` and clean up obsolete event code |
-| Implementing all pages before testing header | Finish header, confirm render and tab switching, then start pages |
-| Using API data before hardcoded version works | Hardcode first, mark `// TODO: replace with API` |
-| Eyeballing spacing from screenshots | Use Photoshop MCP `measure_distance` or `spec.json` bounds |
-| Using `horizontal_gap`/`vertical_gap` for overlapping layers | Use `margin.*` fields instead — gaps are negative when layers overlap |
+| Exporting assets by hand / measuring with a PNG export | `psd2ui assets` renders exactly; numbers come from `spec.json` / the draft |
+| Rewriting the layout from scratch instead of refining the draft | Start from `round_0.md`; change structure and names, keep the numbers |
+| Keeping dynamic items inside a merged artwork | `split` in mapping.json (Step 2) + re-run `assets` |
+| Passing `--model` inside Claude Code / Codex / omp | Agent mode: write the TASK.md answers yourself, no API key |
+| Missing fonts in the report | `--project .` resolves fonts from `_fonts.scss`; add missing font files to `public/fonts` |
+| Names clashing with existing images | `--prefix <event>_` on `assets` |
+| A popup built as a page / its own module | `role: modal` or `role: alert` in mapping.json; styles in `_modal.scss` |
+| Header copied into every page | Move it to `src/layouts/Header.tsx` once (Step 6.1), `z-index: 500` |
+| Child page `.stage` hiding the global background | Remove its background; `background: transparent` |
+| Child screen background covering the header | Header `z-index: 500`, child backdrops `z-index: 1` |
+| Splitting a continuous ribbon into separate screens | One horizontal strip with scroll/drag and arrows |
+| Inventing pagination buttons ("Trước", "Tiếp") | Follow REQUIREMENT.md UX (Story progress bars + tap zones) |
+| New event under a subroute like `/sinh-nhat` | Mount at `/` and remove the obsolete event code |
+| Implementing all pages before the header works | Header first, confirm render and tab switching, then pages |
