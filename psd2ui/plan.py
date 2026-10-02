@@ -32,6 +32,7 @@ from PIL import Image
 
 from . import psd as P
 from . import render
+from .cache import RenderCache, cached_render
 
 PREFIXES = ("bg_", "btn_", "icon_", "img_", "art_", "item_", "title_", "decor_", "logo_")
 CSS_TEXT_EFFECTS = {"DropShadow", "Stroke", "OuterGlow", "ColorOverlay", "GradientOverlay"}
@@ -453,13 +454,18 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         whole = rect == [0, 0, psd.width, psd.height] or s.layer_id is None
         j["crop"] = None if whole else rect
         j["screen"] = None if whole else s.layer_id
-    log(f"plan: {len(units)} unit(s), {len(all_jobs)} render job(s), renderer={renderer}")
+    rc = RenderCache(out, psd_path, renderer)
+    jobs = [j for _, j in all_jobs]
+    todo = sum(1 for j in jobs if not (rc.dir / f"{rc.key(j)}.png").exists())
+    log(f"plan: {len(units)} unit(s), {len(all_jobs)} render job(s) ({len(all_jobs) - todo} cached), "
+        f"renderer={renderer}")
     if (out / "assets").is_dir():  # re-cut: drop images of the previous plan
         for f in (out / "assets").iterdir():
             if f.is_file():
                 f.unlink()
     by_node = {}
-    for idx, im in render.render(renderer, psd_path, psd, [j for _, j in all_jobs], log):
+    stream = cached_render(lambda js: render.render(renderer, psd_path, psd, js, log), rc, jobs)
+    for idx, im in stream:
         u, j = all_jobs[idx]
         scr = pl.screens[u["screen"]]
         if isinstance(im, str):

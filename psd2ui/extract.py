@@ -19,6 +19,8 @@ from psd_tools.constants import Tag
 
 from . import psd as psdlib
 from . import render
+from .cache import RenderCache, cached_render
+
 
 KIND_SHORT = {"smartobject": "smart", "pixel": "pixel", "type": "text", "group": "group",
               "shape": "shape", "artboard": "artboard", "solidcolorfill": "fill",
@@ -127,13 +129,16 @@ def walk(nodes):
         yield from walk(n.get("children", []))
 
 
-def reference_image(psd, psd_path: Path, renderer: str, log) -> tuple:
+def reference_image(psd, psd_path: Path, renderer: str, log, cache_root: Path | None = None) -> tuple:
     """Full-canvas RGBA reference + its source. Photoshop's live render is the ground truth: the
     composite embedded in the file can be stale (seen on real event PSDs)."""
     embedded = psd.topil()
     embedded = embedded.convert("RGBA") if embedded is not None else None
     if renderer == "photoshop":
-        live = next(iter(render.render("photoshop", psd_path, psd, [{"hide": [], "show": []}])))[1]
+        job = {"hide": [], "show": []}
+        rc = RenderCache(cache_root, psd_path, renderer) if cache_root else None
+        render_fn = lambda js: render.render("photoshop", psd_path, psd, js)  # noqa: E731
+        live = next(iter(cached_render(render_fn, rc, [job]) if rc else render_fn([job])))[1]
         if isinstance(live, str):
             raise render.RenderError(f"reference render failed: {live}")
         if embedded is not None and embedded.size == live.size:
@@ -157,7 +162,7 @@ def run(psd_path: Path, psd, out: Path, renderer: str, artboards: list[str] | No
         if not scr_all:
             raise SystemExit(f"no artboard named {artboards}; available: {[s.name for s in psdlib.screens(psd)]}")
 
-    merged, source = reference_image(psd, psd_path, renderer, log)
+    merged, source = reference_image(psd, psd_path, renderer, log, out)
     spec = {"psd": str(psd_path), "canvas": {"w": psd.width, "h": psd.height}, "global_angle": g_angle,
             "reference_source": source, "screens": []}
     for scr in scr_all:

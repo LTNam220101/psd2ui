@@ -187,3 +187,29 @@ def test_bench_compare_gates_on_accuracy_and_errors_not_noise():
     assert bench.compare([_row(failed="boom")], base)[0]                   # now crashes
     bad, notes = bench.compare([_row(images=9, t_total=30.0)], base)
     assert bad == [] and any("images" in n for n in notes) and any("slower" in n for n in notes)
+
+
+# ------------------------------------------------------------------ render cache
+
+def test_cache_renders_only_new_jobs_and_invalidates_on_psd_change(tmp_path):
+    import os
+    from PIL import Image
+    from psd2ui.cache import RenderCache, cached_render
+    psd = tmp_path / "a.psd"
+    psd.write_bytes(b"x")
+    calls = []
+
+    def fake_render(js):
+        calls.append(len(js))
+        for k, _ in enumerate(js):
+            yield k, Image.new("RGBA", (2, 2), (k, 0, 0, 255))
+
+    jobs = [{"hide": [1], "show": []}, {"hide": [2], "show": []}]
+    rc = RenderCache(tmp_path, psd, "photoshop")
+    assert len(list(cached_render(fake_render, rc, jobs))) == 2 and calls == [2]
+    jobs.append({"hide": [3], "show": [], "crop": [0, 0, 5, 5]})
+    got = dict(cached_render(fake_render, RenderCache(tmp_path, psd, "photoshop"), jobs))
+    assert calls == [2, 1] and set(got) == {0, 1, 2}               # only the new job rendered
+    os.utime(psd, ns=(1, 1))                                        # PSD changed -> everything stale
+    list(cached_render(fake_render, RenderCache(tmp_path, psd, "photoshop"), jobs))
+    assert calls == [2, 1, 3]

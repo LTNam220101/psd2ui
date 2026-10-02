@@ -12,6 +12,7 @@ cut itself is: missing/misplaced/wrongly-blended assets show up as mismatch.
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -102,8 +103,10 @@ def _progress(msg: str) -> None:
         print("   " + msg.strip(), flush=True)
 
 
-def run_one(psd_path: Path, out_root: Path, renderer: str, fmt: str = "png") -> dict:
+def run_one(psd_path: Path, out_root: Path, renderer: str, fmt: str = "png", warm: bool = False) -> dict:
     out = out_root / P.slugify(psd_path.stem)
+    if not warm:  # cold run: timings must not come from the render cache
+        shutil.rmtree(out / ".cache", ignore_errors=True)
     row: dict = {"psd": psd_path.name, "size_mb": round(psd_path.stat().st_size / 1e6), "renderer": renderer}
     t = time.time()
     try:
@@ -125,12 +128,12 @@ def run_one(psd_path: Path, out_root: Path, renderer: str, fmt: str = "png") -> 
     return row
 
 
-def run(psds: list[Path], out_root: Path, renderer: str, log=print) -> list[dict]:
+def run(psds: list[Path], out_root: Path, renderer: str, log=print, warm: bool = False) -> list[dict]:
     """Benchmark every PSD; rewrites <out>/bench.json after each one so a crash or hang keeps earlier results."""
     rows: list[dict] = []
     for i, p in enumerate(psds, 1):
         log(f"[{i}/{len(psds)}] {p.name} ({p.stat().st_size / 1e6:.0f} MB)")
-        r = run_one(p, out_root, renderer)
+        r = run_one(p, out_root, renderer, warm=warm)
         rows.append(r)
         save(rows, out_root / "bench.json")
         if "failed" in r:

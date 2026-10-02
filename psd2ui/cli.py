@@ -239,7 +239,7 @@ def cmd_bench(a) -> None:
     for p in paths:
         if not p.exists():
             sys.exit(f"no such file: {p}")
-    rows = bench.run(paths, Path(a.out), renderer, log)
+    rows = bench.run(paths, Path(a.out), renderer, log, warm=a.warm)
     log("\n" + bench.table(rows))
     if a.save_baseline:
         bench.save(rows, Path(a.save_baseline))
@@ -368,6 +368,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", default="bench/out")
     p.add_argument("--renderer", choices=["auto", "photoshop", "psd-tools"], default="auto")
     p.add_argument("--save-baseline", metavar="FILE")
+    p.add_argument("--warm", action="store_true", help="keep the render cache (measure re-run speed)")
     p.add_argument("--baseline", metavar="FILE", help="compare with a saved baseline; exit 1 on regression")
     p = sub.add_parser("run", help="all stages (agent mode stops where the agent has to answer)")
     psd_args(p)
