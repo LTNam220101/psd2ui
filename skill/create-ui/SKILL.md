@@ -88,7 +88,10 @@ The first run prefills `design/<event>/mapping.json` with deterministic guesses,
 (component names, roles, header per page unit, lists, dynamic-looking texts, `"background": "cover"`). Read
 MAPPING_TASK.md, open every unit's reference image, then **correct and complete** that file with the requirement
 (rename components, fix roles, remove static texts flagged as dynamic, add `requirement_screen`, triggers, split,
-animations, questions) and delete the `_prefilled` key. It is never overwritten once it exists. The fields:
+animations, questions) and delete the `_prefilled` key. It is never overwritten once it exists. Check the known weak
+spots of the guesses first: static texts containing numbers ("+10", "1 triệu trận") flagged as `elements`, every hidden
+in-page state guessed as `tab`, carousels drawn in perspective not detected as `lists`, alerts of baked art defaulting
+to `success`. The fields:
 - `units`: component names, route, `role`:
   - `screen` / `tab` / `page` → a page component;
   - `modal` (content popup: rules, history, missions, reward lists) → the project's `<Modal>`, component `Modal<Name>`;
@@ -102,6 +105,8 @@ animations, questions) and delete the `_prefilled` key. It is never overwritten 
 - `animations`: the motion plan (presets + role defaults are listed in the task); requirement effects first.
 - `header`: the persistent site header, one group id per page unit (`{"<unit>": "g426"}`). `react` turns it into one
   shared `Header` component and removes it from every page.
+- `background`: `cover` (default: the event background also fills the screen around the 16:9 stage) or `fit` (only
+  when the design/requirement says it must stay inside 1920×1080).
 
 ```bash
 $P2U map design/<event> --check    # validates ids/presets/roles, prints questions
@@ -129,10 +134,10 @@ Write a plan and get confirmation before Step 4:
 $P2U layout design/<event> --project .
 ```
 
-For every screen unit this writes `layout/TASK.md` **and a generated draft `layout/llm/round_0.md`, already checked**
-(`layout/FIX.md`, `verify_r0/`): exact boxes, PSD groups as containers, evenly spaced rows/columns as flex, text placed
-with the font's real metrics, `data-field` / `data-list` / motion from the mapping. It typically has 0 text issues and a
-few % pixel mismatch (anti-aliasing). Your job is the structure, not the numbers:
+For every page unit (screen/tab/page) this writes `layout/TASK.md` **and a generated draft `layout/llm/round_0.md`,
+already checked** (`layout/FIX.md`, `verify_r0/`): exact boxes, PSD groups as containers, evenly spaced rows/columns
+as flex, text placed with the font's real metrics, `data-field` / `data-list` / motion from the mapping. It typically
+has 0 text issues and a few % pixel mismatch (anti-aliasing). Your job is the structure, not the numbers:
 - semantic BEM names and components; flex/grid for real rows, columns and lists (keep `data-list` items identical);
 - `<button>` / `<a>` for interactive things; the continuous ribbon as one horizontal strip, Story slides as a list;
 - keep measured positions (copy numbers from the draft, never re-estimate).
@@ -175,13 +180,17 @@ npm run generate-css                      # or: bun run generate-css / node tool
 
 ## Step 6 — Wire into the app: header first, then pages, then verify
 
-1. **Header first** (every page depends on it): `react`/`install` already produced `src/layouts/Header.tsx`, rendered
-   once by `MainLayout`. Turn the tabs into `NavLink`s (active state from the route), open rules/history via store
-   flags (`updateState('modalRulesStatus', true)`), never API calls; keep logic the old header had (user name, event
-   dates) as hardcoded values / TODOs. Confirm it renders above every page and switches tabs.
-2. **Global background**: already on `#main-body` (managed block) and child `.stage`s are transparent. Check that the
-   install log says `background on #main-body` for every page that should share it; child backdrops (e.g. a spin
-   field) stay at `z-index: 1`, below the header.
+1. **Header first** (every page depends on it): `react` wrote one `design/<event>/react/layout/Header.tsx` +
+   `Header.module.scss`. The project already has `src/layouts/Header.tsx`, so `install` keeps it (it only overwrites
+   with `--force`, which also overwrites pages and images): merge by hand — replace the old header's markup/styles with
+   the generated ones, keep its logic (user name, event dates, `updateState('modalRulesStatus', true)` store flags), and
+   delete the old header styles it no longer uses. Turn the tabs into `NavLink`s: the header is taken from the first
+   page unit, so the active-tab look of the other units (their own menu art) becomes the route-driven active class.
+   Never API calls. Confirm it renders above every page and switches tabs.
+2. **Global background**: the `react` log says `(background on #main-body)` for every page that shares the event
+   background (their `.stage` is transparent) and `(own backdrop on .stage)` for pages with their own; the
+   `// psd2ui:background` block in `_base.scss` covers `#main-body` and, with `cover`, the whole `body`. Child backdrops
+   (e.g. a spin field) stay at `z-index: 1`, below the header.
 3. **Routes**: add them in `src/App.tsx` under `MainLayout`; a replacing event is mounted at `/` and the obsolete event
    pages/routes are removed.
 4. **Pages one by one**: split into components under `src/components/feature/<Feature>/` (one component per file,
@@ -208,7 +217,8 @@ page scrolling, a cut-off stage and flat bands around the stage (background not 
 their own `reference.png` + `manifest.json` (popup elements only). The reference is the popup on black while the app
 dims the page behind it: judge the popup area and the text/image tables, not the overall percentage. Do not move on
 while the report lists text, image or viewport issues, or a layer with unexplained mismatch (dynamic data and
-animation are explained).
+animation are explained). On tab/page units the header can differ from the PSD only by the active-tab state: that is
+explained once the route-driven active class matches the unit's design.
 
 ## Rules
 
@@ -249,3 +259,4 @@ animation are explained).
 | Inventing pagination buttons ("Trước", "Tiếp") | Follow REQUIREMENT.md UX (Story progress bars + tap zones) |
 | New event under a subroute like `/sinh-nhat` | Mount at `/` and remove the obsolete event code |
 | Implementing all pages before the header works | Header first, confirm render and tab switching, then pages |
+| `install --force` to get the new header into an existing project | It also overwrites pages and images: merge `react/layout/Header.tsx` into `src/layouts/Header.tsx` by hand |
