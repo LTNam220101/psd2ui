@@ -220,6 +220,31 @@ def _load(page, url: str) -> None:
     page.evaluate("document.fonts.ready.then(() => true)")
 
 
+def run_steps(page, steps) -> None:
+    """Opening steps: "selector" = click; {"click": sel, "times": n}; {"js": "code"} (e.g. a debug hook that opens
+    a date-gated popup); {"wait": ms}."""
+    for st in steps or []:
+        if isinstance(st, str):
+            st = {"click": st}
+        if "click" in st:
+            for _ in range(int(st.get("times", 1))):
+                page.click(st["click"], timeout=5000)
+                page.wait_for_timeout(int(st.get("pause", 300)))
+        elif "js" in st:
+            page.evaluate(f"async () => {{ {st['js']} }}")
+            page.wait_for_timeout(300)
+        elif "wait" in st:
+            page.wait_for_timeout(int(st["wait"]))
+
+
+def step_text(st) -> str:
+    if isinstance(st, str):
+        return st
+    if "click" in st:
+        return st["click"] + (f" x{st['times']}" if st.get("times", 1) != 1 else "")
+    return "js" if "js" in st else f"wait {st.get('wait')}ms"
+
+
 def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait: int, freeze: bool,
             isolate: bool = False):
     """isolate: hide everything but the captured element's top-level ancestor on a black page (popup references are
@@ -233,9 +258,7 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
         browser = _launch(p)
         page = browser.new_page(viewport={"width": size[0], "height": size[1]}, device_scale_factor=1)
         _load(page, url)
-        for sel in clicks or []:
-            page.click(sel)
-            page.wait_for_timeout(300)
+        run_steps(page, clicks)
         page.wait_for_timeout(wait)
         anims = page.evaluate(MOTION_JS, {k: v[0] for k, v in motion.PRESETS.items()})
         if freeze:
@@ -250,15 +273,22 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
         if isolate and sel and page.evaluate(ISOLATE_JS, sel):
             notes.append("page behind the popup hidden (the reference is the popup alone on black)")
         anim = "disabled" if freeze else "allow"
-        png = page.locator(sel).first.screenshot(animations=anim) if sel else page.screenshot(animations=anim)
-        texts = page.evaluate(TEXTS_JS, sel)
-        images = page.evaluate(IMAGES_JS, sel)
+        if isolate and sel:
+            full = Image.open(io.BytesIO(page.screenshot(animations=anim))).convert("RGB")
+            frame, texts, images = _popup_capture(page, sel, full.size, size)
+            png = None
+            shot = full.crop(tuple(round(v) for v in (frame[0], frame[1], frame[0] + frame[2], frame[1] + frame[3])))
+        else:
+            png = page.locator(sel).first.screenshot(animations=anim) if sel else page.screenshot(animations=anim)
+            texts = page.evaluate(TEXTS_JS, sel)
+            images = page.evaluate(IMAGES_JS, sel)
         broken = page.evaluate("() => [...document.images].filter(i => i.src && i.complete && !i.naturalWidth).map(i => i.src)")
         broken += page.evaluate("""() => performance.getEntriesByType('resource')
             .filter(e => e.initiatorType === 'css' && e.responseStatus >= 400).map(e => e.name)""")
         failed_fonts = page.evaluate("() => [...document.fonts].filter(f => f.status === 'error').map(f => f.family)")
         browser.close()
-    shot = Image.open(io.BytesIO(png)).convert("RGB")
+    if png is not None:
+        shot = Image.open(io.BytesIO(png)).convert("RGB")
     if broken:
         notes.append("missing images: " + ", ".join(sorted(set(broken))[:20]))
     if failed_fonts:
@@ -285,7 +315,7 @@ def parse_viewports(spec: str) -> list[tuple[int, int]]:
 
 
 def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: int, freeze: bool,
-                      isolate: bool = False) -> list[dict]:
+                      isolate: bool = False, stage_size: tuple[int, int] = (1920, 1080)) -> list[dict]:
     """The page loaded fresh at each viewport (px2res switches vh/vw by media query): stage screenshot, the whole
     viewport (for the bands around the stage), DOM texts/images, the stage rect and the scroll size."""
     from playwright.sync_api import sync_playwright
@@ -296,9 +326,7 @@ def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: i
         for vw, vh in viewports:
             page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=1)
             _load(page, url)
-            for sel in clicks or []:
-                page.click(sel)
-                page.wait_for_timeout(300)
+            run_steps(page, clicks)
             page.wait_for_timeout(wait)
             if freeze:
                 page.evaluate(FREEZE_JS)
@@ -307,18 +335,45 @@ def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: i
             anim = "disabled" if freeze else "allow"
             if isolate and sel:
                 page.evaluate(ISOLATE_JS, sel)
-            rect = page.evaluate("(s) => { const r = (s && document.querySelector(s) || document.body)"
-                                 ".getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }", sel)
             scroll = page.evaluate("() => { const e = document.scrollingElement || document.documentElement;"
                                    " return [e.scrollWidth, e.scrollHeight]; }")
             full = Image.open(io.BytesIO(page.screenshot(animations=anim))).convert("RGB")
-            stage = (Image.open(io.BytesIO(page.locator(sel).first.screenshot(animations=anim))).convert("RGB")
-                     if sel else full)
+            if isolate and sel:  # a popup is centred on the screen, not on the page stage
+                rect, texts, images = _popup_capture(page, sel, (vw, vh), stage_size)
+                stage = full.crop(tuple(round(v) for v in (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])))
+            else:
+                rect = page.evaluate("(s) => { const r = (s && document.querySelector(s) || document.body)"
+                                     ".getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }", sel)
+                stage = (Image.open(io.BytesIO(page.locator(sel).first.screenshot(animations=anim))).convert("RGB")
+                         if sel else full)
+                texts, images = page.evaluate(TEXTS_JS, sel), page.evaluate(IMAGES_JS, sel)
             out.append({"viewport": (vw, vh), "selector": sel, "rect": rect, "scroll": scroll, "full": full,
-                        "stage": stage, "texts": page.evaluate(TEXTS_JS, sel), "images": page.evaluate(IMAGES_JS, sel)})
+                        "stage": stage, "texts": texts, "images": images, "isolated": bool(isolate and sel)})
             page.close()
         browser.close()
     return out
+
+
+def popup_frame(vw: float, vh: float, w: int, h: int) -> list[float]:
+    """The w x h stage a popup is drawn in on a vw x vh screen: px2res scale (fit), centred like the overlay
+    centres its content. Pages use their real #main-body instead (it can sit at the top on 4:3 screens)."""
+    s = min(vw / w, vh / h)
+    return [(vw - w * s) / 2, (vh - h * s) / 2, w * s, h * s]
+
+
+def _popup_capture(page, sel: str, screen: tuple[int, int], stage_size: tuple[int, int]):
+    """(frame rect, texts, images) of an isolated popup, DOM boxes moved from the overlay's origin to the frame's."""
+    frame = popup_frame(screen[0], screen[1], *stage_size)
+    o = page.evaluate("(s) => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.top]; }",
+                      sel)
+    dx, dy = o[0] - frame[0], o[1] - frame[1]
+    texts, images = page.evaluate(TEXTS_JS, sel), page.evaluate(IMAGES_JS, sel)
+    for d in texts + images:
+        d["x"] += dx
+        d["y"] += dy
+        if d.get("origin"):
+            d["origin"] = [d["origin"][0] + dx, d["origin"][1] + dy]
+    return frame, texts, images
 
 
 def _scaled(entries: list[dict], s: float) -> list[dict]:
@@ -376,13 +431,14 @@ def viewport_check(ref: Image.Image, base_texts: list[dict], base_images: list[d
         comp.save(d / "compare.png")
         c["full"].save(d / "screen.png")
         issues, notes = [], []
-        if abs(h / ref.height - s) > 0.01:
+        iso = c.get("isolated")  # popup on black in its centred frame: no page stage, no background to judge
+        if not iso and abs(h / ref.height - s) > 0.01:
             issues.append(f"stage not scaled uniformly ({w:.0f}x{h:.0f})")
-        if x < -1 or y < -1 or x + w > vw + 1 or y + h > vh + 1:
+        if not iso and (x < -1 or y < -1 or x + w > vw + 1 or y + h > vh + 1):
             issues.append(f"stage cut off (at {x:.0f},{y:.0f} size {w:.0f}x{h:.0f})")
         if c["scroll"][0] > vw + 1 or c["scroll"][1] > vh + 1:
             issues.append(f"page scrolls ({c['scroll'][0]}x{c['scroll'][1]})")
-        flat = bands_flat(c["full"], c["rect"])
+        flat = None if iso else bands_flat(c["full"], c["rect"])
         if flat:
             (issues if cover else notes).append(f"bands around the stage are flat {flat}"
                                                 + (": the event background does not cover the screen" if cover
@@ -466,6 +522,22 @@ def _css_matrix(m) -> str:
     return "matrix(" + ", ".join(f"{v:.3f}" for v in m) + ")"
 
 
+def mark_dynamic(targets: tuple[list[dict], list[dict]] | None, mp: dict, unit: str):
+    """Texts mapped as data (`elements` field / `lists`) carry `dynamic`: when the page shows other content there
+    (real data, a list built from an array), the text check notes it instead of reporting NOT FOUND."""
+    if not targets:
+        return targets
+    fields = {k: v.get("field") for k, v in mp.get("elements", {}).get(unit, {}).items()}
+    for lst in mp.get("lists", {}).get(unit, []):
+        for e in lst.get("elements", []):
+            fields.setdefault(e, lst.get("field"))
+    for t in targets[0]:
+        f = fields.get(f"t{t['psd']}")
+        if f:
+            t["dynamic"] = f
+    return targets
+
+
 def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict]:
     by_psd = {d["psd"]: d for d in sorted(dom, key=lambda c: c["depth"]) if d.get("psd")}  # deepest wins
     partial: set[int] = set()
@@ -498,6 +570,10 @@ def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict
     for ti, t in enumerate(targets):
         row = {"psd": t["psd"], "text": t["content"].replace("\n", "⏎")[:40], "issues": []}
         d = match.get(ti)
+        if t.get("dynamic") and (d is None or id(t) in partial):
+            row["note"] = f"dynamic ({t['dynamic']}): the page shows data, not the PSD sample text"
+            rows.append(row)
+            continue
         if d is None:
             row["issues"].append("NOT FOUND in page")
             rows.append(row)
@@ -656,7 +732,7 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
 
     vps = []
     if viewports and url:
-        caps = capture_viewports(url, viewports, selector, clicks, wait, freeze, isolate)
+        caps = capture_viewports(url, viewports, selector, clicks, wait, freeze, isolate, ref.size)
         vps = viewport_check(ref, texts, images, targets, caps, out, threshold=threshold, tol=tol, cover=cover)
 
     bad = [t for t in texts if t["issues"]]
@@ -697,7 +773,7 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
                   "| psd | text | size page/PSD | dx | dy | issues |", "|---|---|---|---|---|---|"]
         for t in sorted(texts, key=lambda t: -len(t["issues"])):
             lines.append(f"| #{t['psd']} | {t['text']} | {t.get('size', '-')} | {t.get('dx', '-')} | {t.get('dy', '-')} | "
-                         f"{'; '.join(t['issues']) or 'ok'} |")
+                         f"{'; '.join(t['issues']) or t.get('note') or 'ok'} |")
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     report = {"overall_mismatch_pct": round(overall, 2), "notes": notes, "regions": regions, "texts": texts,
               "images": images, "motion": anims, "viewports": vps}
@@ -769,9 +845,11 @@ def parse_trigger(trigger: str | None) -> dict:
     "click 'THỂ LỆ' (`the_le` in fix_1308)" -> THỂ LỆ / the_le / fix_1308."""
     s = trigger or ""
     text = re.search(r"['\"‘“]([^'\"‘’“”]+)['\"’”]", s)
-    eid = re.search(r"`([^`]+)`(?:\s+in\s+`?([\w.-]+))?", s)
+    eid = re.search(r"`([^`]+)`(?:\s+in\s+`?([\w.-]+))?", s) or re.search(r"\(([A-Za-z_][\w.-]*)\)", s)
+    route = re.search(r"\bon\s+(/[\w/-]*)", s)  # "… on /spin": the page the trigger lives on
     return {"text": text.group(1).strip() if text else None, "id": eid.group(1) if eid else None,
-            "unit": eid.group(2) if eid and eid.group(2) else None}
+            "unit": eid.group(2) if eid and eid.lastindex and eid.lastindex > 1 and eid.group(2) else None,
+            "route": route.group(1) if route else None}
 
 
 def _node(tree: list[dict], eid: str) -> dict | None:
@@ -834,6 +912,7 @@ def unit_plan(out: Path, unit: str, mp: dict, manifests: dict[str, dict]) -> dic
     plan = {"unit": unit, "ref": out / unit / "reference.png", "manifest": out / unit / "manifest.json",
             "out": out / "verify" / unit, "route": None, "selector": None, "isolate": False, "clicks": [],
             "opens": [], "skip": None}
+    trig_route = None
     for i, u in enumerate(chain):
         e = units.get(u, {})
         if e.get("route"):
@@ -841,6 +920,8 @@ def unit_plan(out: Path, unit: str, mp: dict, manifests: dict[str, dict]) -> dic
             break
         if manifests[u].get("kind") == "screen":
             break
+        if i > 0 and e.get("role") in POPUP_ROOT and units.get(chain[i - 1], {}).get("role") in POPUP_ROOT:
+            continue  # a PSD folder of popups: the app opens each popup on its own, not through this one
         if e.get("role") in POPUP_ROOT and plan["selector"] is None:
             plan["selector"], plan["isolate"] = POPUP_ROOT[e["role"]], True
         if not e.get("trigger"):
@@ -851,6 +932,9 @@ def unit_plan(out: Path, unit: str, mp: dict, manifests: dict[str, dict]) -> dic
         where = next((w for w in ([t["unit"]] if t["unit"] in manifests else []) + chain[i + 1:]
                       if t["id"] and _node(manifests[w]["tree"], t["id"])), None)
         node = _node(manifests[where]["tree"], t["id"]) if where else None
+        if node is None and t["id"]:  # "(bday_ds_qua)": an asset name instead of an element id
+            where, node = next(((w, n) for w in manifests for n in _descendants({"children": manifests[w]["tree"]})
+                                if n.get("file") and Path(n["file"]).stem == t["id"]), (where, None))
         target = {"text": t["text"] or (node or {}).get("content"), "files": [], "cls": [], "box": None,
                   "stage": manifests[where]["size"] if where else None,
                   "frame": _frame(where or (chain[i + 1] if i + 1 < len(chain) else u), chain, units)}
@@ -860,6 +944,14 @@ def unit_plan(out: Path, unit: str, mp: dict, manifests: dict[str, dict]) -> dic
             target["cls"] = layout_classes(out / where / "layout", node)
             target["box"] = node.get("box")
         plan["opens"].insert(0, {"unit": u, "trigger": e["trigger"], "id": t["id"], "in": where, "target": target})
+        # the outermost trigger's page wins over the PSD nesting: "… on /spin", or the routed unit it is drawn in
+        trig_route = t["route"] or (units[where]["route"] if where and units.get(where, {}).get("route") else None)
+    if trig_route:
+        plan["route"] = trig_route
+    opened = units.get(unit, {}).get("open")
+    if opened:  # explicit steps from mapping.json (slideshows, date-gated popups): no trigger resolution
+        plan["opens"], plan["skip"], plan["clicks"] = [], None, list(opened.get("steps", []))
+        plan["route"] = opened.get("route", plan["route"])
     return plan
 
 

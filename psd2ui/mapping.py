@@ -4,7 +4,9 @@ Produces <out>/mapping.json:
 {
   "units":    {"<unit>": {"component": "EventHome", "requirement_screen": "…", "role": "screen|tab|page|modal|alert",
                           "alert_type": "success|error|confirm (alerts)", "route": "/",
-                          "trigger": "how the state opens (popups/tabs)"}},
+                          "trigger": "how the state opens (popups/tabs)",
+                          "open": {"route": "/", "steps": ["<selector>", {"click": "<sel>", "times": 3},
+                                                           {"js": "<code>"}, {"wait": 500}]}}},
   "elements": {"<unit>": {"<element id>": {"field": "user.turns", "note": "…"}}},
   "lists":    {"<unit>": [{"field": "missions", "elements": ["<id>", …], "note": "repeated item layout"}]},
   "split":    [<psd layer id> | {"id": <psd layer id>, "name": "reward"}, …],
@@ -13,6 +15,8 @@ Produces <out>/mapping.json:
   "background": "cover|fit",
   "questions": ["design vs requirement conflicts / gaps"]
 }
+- units.<u>.open: exact steps that open a unit in the app, for `verify --unit` when its trigger cannot be resolved
+  (story slides = N clicks on next, date-gated popups = a debug hook via js). Written by whoever builds the feature.
 - elements: texts/images whose content comes from data (counters, names, dates, rewards) -> `data-field`
   in the layout and a TODO in React.
 - lists: elements that are instances of one repeated item (missions, rewards, ranking rows) -> built as a
@@ -554,6 +558,18 @@ def validate(out: Path, data: dict) -> list[str]:
             probs.append(f"split entry {x!r}: expected a layer id or {{\"id\": <int>, \"name\": \"...\"}}")
     if data.get("background", "cover") not in ("cover", "fit"):
         probs.append(f"background {data['background']!r} (cover|fit)")
+    for name, u in data.get("units", {}).items():
+        o = u.get("open")
+        if o is None:
+            continue
+        steps = o.get("steps") if isinstance(o, dict) else None
+        if not isinstance(steps, list) or ("route" in o and not str(o["route"]).startswith("/")):
+            probs.append(f"units.{name}.open: expected {{\"route\": \"/path\" (optional), \"steps\": [...]}}")
+            continue
+        for st in steps:
+            if not (isinstance(st, str) or (isinstance(st, dict) and len({"click", "js", "wait"} & st.keys()) == 1)):
+                probs.append(f"units.{name}.open step {st!r}: a selector, {{\"click\": sel, \"times\": n}}, "
+                             "{\"js\": code} or {\"wait\": ms}")
     return probs
 
 

@@ -35,11 +35,16 @@ So the main agent **orchestrates and delegates**; workers start with a fresh, sm
 
 - **Main agent reads only**: REQUIREMENT.md, reference images it needs for decisions, tool logs, and worker reports.
   It never reads `spec.md`, `MAPPING_TASK.md`, manifests, `TASK.md`, `FIX.md`, verify reports or round files itself.
-- **Workers** (one per slice, in parallel; use the `ui-worker` agent when the harness has it — omp:
-  `~/.omp/agent/agents/ui-worker.md`, Sonnet — otherwise the default worker):
+- **Workers** (one per slice, in parallel). **Every worker — mapping, layout, feature, verify/fix — is dispatched as
+  the `ui-worker` agent** when the harness has it (omp: `~/.omp/agent/agents/ui-worker.md`, Sonnet). Never pick the
+  default/`task` (Opus) worker for these slices; only re-dispatch a slice to it after a `ui-worker` failed it twice,
+  and say so in the plan. (Measured: 5 feature workers on Opus cost $25 of a $36.65 run.)
   - Step 2: one mapping worker (corrects the prefilled `mapping.json`, runs `map --check`).
   - Step 4: one layout worker per unit (or per group of small units).
-  - Step 6.4–6.6: one feature worker per page/feature, then one verify/fix worker per page or popup group.
+  - Step 6.4: one **build** worker per page/feature: builds it, runs `tsc`, adds `units[u].open` for its states
+    (below), and stops — it does **not** run the verify loop.
+  - Step 6.6: one **verify/fix** worker per page or popup group, dispatched fresh after the build workers finish,
+    with only the `verify --unit` commands of its units and the files it may edit.
   - Give each worker the full slice: files it owns, the exact check command, the acceptance ("Clean" /
     verify table with no unexplained issue), the project rules below. Workers report numbers, not prose.
 - **Batch re-cuts**: collect every `split` / `title_` change first, then run `assets` once; `install` then updates
@@ -217,12 +222,17 @@ npm run generate-css                      # or: bun run generate-css / node tool
    (e.g. a spin field) stay at `z-index: 1`, below the header.
 3. **Routes**: add them in `src/App.tsx` under `MainLayout`; a replacing event is mounted at `/` and the obsolete event
    pages/routes are removed.
-4. **Pages, one feature worker each** (parallel): split into components under `src/components/feature/<Feature>/`
-   (one component per file, keeping the generated class names and SCSS); turn each `data-list` block into a hardcoded
-   array + `.map()` and each `field` TODO into a value from that array (keep the `// TODO: replace with API`
-   markers). Build continuous ribbons as one strip (`overflow-x: auto`, drag, wheel, arrows) and Story slideshows
-   with progress bars + tap zones. The main agent owns shared files (`App.tsx`, store, `Header.tsx`, `_modal.scss`
-   base rules) and wires them before dispatching.
+4. **Pages, one build worker each** (parallel, `ui-worker`): split into components under
+   `src/components/feature/<Feature>/` (one component per file, keeping the generated class names and SCSS); turn
+   each `data-list` block into a hardcoded array + `.map()` and each `field` TODO into a value from that array (keep
+   the `// TODO: replace with API` markers). Build continuous ribbons as one strip (`overflow-x: auto`, drag, wheel,
+   arrows) and Story slideshows with progress bars + tap zones. Give controls a stable `data-testid` and, for every
+   unit of the feature that its mapping `trigger` cannot open by itself (story slides, scroll positions,
+   date-gated popups, in-game states), add `units[<unit>].open` to `mapping.json`, e.g.
+   `{"route": "/", "steps": [{"click": "[data-testid=story-next]", "times": 3}]}` or
+   `{"route": "/milestone", "steps": [{"js": "window.__debug.openGift()"}]}` (`steps`: selector, `{"click", "times"}`,
+   `{"js"}`, `{"wait"}`). The build worker stops after `tsc` passes; it does not verify. The main agent owns shared
+   files (`App.tsx`, store, `Header.tsx`, `_modal.scss` base rules) and wires them before dispatching.
 5. **Popups**: add each modal's `modal<Name>Status?: boolean` flag to `src/store/index.ts`, render `<Modal<Name> />` once
    where the existing modals (e.g. `ModalRules`) are rendered, open it from the mapping `trigger`. Paste each alert's
    `show…()` call where the action happens. Frame changes that belong to every popup (frame background, title bar,
@@ -236,11 +246,13 @@ $P2U verify design/<event> --unit <unit> --url http://localhost:5173 --project .
 ```
 
 `--unit` derives everything from mapping.json + the manifests: the unit's reference and manifest, its route (or its
-parent screen's), and for popups the overlay selector (`.ReactModal__Overlay` / `.swal2-container`, page behind
-hidden so it matches the popup-on-black reference) plus the clicks that open it, resolved from the mapping `trigger`
-(by the image it shows, its class, or its text). If a trigger cannot be resolved it prints the exact `--click` to
-add. `--unit all` writes `design/<event>/verify/summary.md` (unit, mismatch, texts off, images off, viewport
-problems); the main agent reads only that table and dispatches workers for the rows with problems.
+parent screen's, or the page its trigger names: "… on /spin"), and for popups the overlay (`.ReactModal__Overlay` /
+`.swal2-container`, page behind hidden, compared in a centred 16:9 frame at every viewport) plus the clicks that open
+it, resolved from the mapping `trigger` (by the image it shows, its class, or its text). `units[u].open` replaces that
+resolution with exact steps. If a unit cannot be opened it prints the exact `--click` to add — then add `open` to
+mapping.json rather than passing flags each run. Texts mapped as data (`elements`, `lists`) that show other content
+in the app are noted as dynamic, not reported. `--unit all` writes `design/<event>/verify/summary.md`; the main agent
+reads only that table and dispatches one verify/fix worker per page or popup group with problems.
 
 The report checks every text (ink box, size, colour, font) and every image (the element showing that file must
 have the PSD box within 2px); repeated texts/icons are paired with the copy at their own place. `--viewports default`

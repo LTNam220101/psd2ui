@@ -199,6 +199,20 @@ that open it, resolved from the mapping `trigger` by the image it shows, its CSS
 the PSD box. Unresolvable triggers print the exact `--click` to add; explicit flags win. `--unit all` prints and writes
 `verify/summary.md` (unit, mismatch, texts off, images off, viewport problems).
 
+- Popups are compared in the stage they are drawn in: a centred px2res 1920×1080 frame of the screen (at 21:9 / 4:3
+  too), with the page behind hidden — so the band/background and "stage cut off" checks apply to pages only.
+- A popup that sits in a PSD folder of popups opens on its own (the folder is not an app state); a trigger that says
+  "… on /spin" (or whose element is drawn in a routed unit) sets the page to open first.
+- `units[u].open` = exact steps when no trigger can be resolved: `{"route": "/", "steps": ["sel",
+  {"click": "sel", "times": 7}, {"js": "window.__debug.openGift()"}, {"wait": 500}]}` (story slides, scroll
+  positions, date-gated popups). `map --check` validates it.
+- Texts mapped as data (`elements` / `lists`) that show other content in the app are noted `dynamic (field)`, not
+  reported as NOT FOUND.
+
+On the birthday event (24 units): every popup with a resolvable trigger opens without flags (the_le, lịch sử,
+danh sách quà — via "on /spin" + its asset name, nhiệm vụ, download via `open`), and Thể lệ goes from 3/4 viewports
+with false "background does not cover" problems to 0/4. `--unit all` without viewports: 94 s.
+
 ## Install updates
 
 `install` keeps a ledger (`<out>/.cache/installed.json`) of the images it wrote. After a re-cut it updates those in

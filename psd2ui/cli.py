@@ -435,12 +435,13 @@ def verify_units(a) -> None:
         log(f"[{u}] {url or a.shot}" + (f" route {plan['route']}" if plan["route"] else " (no route in mapping.json: "
                                                                                          "--url as is)")
             + (f", element {plan['selector']}" if plan["selector"] else "")
-            + (f", clicks {' '.join(clicks)}" if clicks else "") + (", page behind hidden" if plan["isolate"] else ""))
+            + (f", steps {' '.join(compare.step_text(c) for c in clicks)}" if clicks else "") + (", page behind hidden" if plan["isolate"] else ""))
         ref = Path(plan["ref"])
         if a.spec and not a.manifest:
             targets = compare.targets_from_spec(json.loads(Path(a.spec).read_text(encoding="utf-8")), ref)
         else:
-            targets = compare.targets_from_manifest(json.loads(Path(plan["manifest"]).read_text(encoding="utf-8")), table)
+            targets = compare.mark_dynamic(compare.targets_from_manifest(
+                json.loads(Path(plan["manifest"]).read_text(encoding="utf-8")), table), mp, u)
         try:
             rep = compare.run(ref, Path(plan["out"]), url=url, shot_path=Path(a.shot) if a.shot else None,
                               targets=targets, selector=plan["selector"], clicks=clicks, wait=a.wait,

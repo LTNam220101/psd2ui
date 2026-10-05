@@ -720,10 +720,12 @@ def test_verify_explicit_flags_override_the_derived_plan(tmp_path):
 
 
 @pytest.mark.parametrize("trigger,expected", [
-    ("click 'THỂ LỆ' (`the_le` in fix_1308)", {"text": "THỂ LỆ", "id": "the_le", "unit": "fix_1308"}),
-    ("click “Nhận quà”", {"text": "Nhận quà", "id": None, "unit": None}),
-    ("tab `g12`", {"text": None, "id": "g12", "unit": None}),
-    (None, {"text": None, "id": None, "unit": None}),
+    ("click 'THỂ LỆ' (`the_le` in fix_1308)", {"text": "THỂ LỆ", "id": "the_le", "unit": "fix_1308", "route": None}),
+    ("click “Nhận quà”", {"text": "Nhận quà", "id": None, "unit": None, "route": None}),
+    ("tab `g12`", {"text": None, "id": "g12", "unit": None, "route": None}),
+    ("click the Danh sách quà icon (bday_ds_qua) on /spin",
+     {"text": None, "id": "bday_ds_qua", "unit": None, "route": "/spin"}),
+    (None, {"text": None, "id": None, "unit": None, "route": None}),
 ])
 def test_verify_parse_trigger(trigger, expected):
     from psd2ui import compare
@@ -735,3 +737,52 @@ def test_verify_page_url_appends_the_route_to_the_app_root():
     assert compare.page_url("http://localhost:5173", "/") == "http://localhost:5173/"
     assert compare.page_url("http://localhost:5173/event/", "/ranking") == "http://localhost:5173/event/ranking"
     assert compare.page_url("http://localhost:5173/x?y=1", None) == "http://localhost:5173/x?y=1"
+
+
+def test_popup_in_a_popup_folder_opens_on_its_own_and_open_steps_replace_triggers(tmp_path):
+    from psd2ui import compare
+    manifests, mp = _verify_design(tmp_path)
+    # "tab" is a second popup drawn inside popup p's PSD folder: the app opens it directly, not through p
+    mp["units"]["tab"] = {"role": "modal", "trigger": "click 'THỂ LỆ' (`btn` in s)"}
+    t = compare.unit_plan(tmp_path, "tab", mp, manifests)
+    assert [o["unit"] for o in t["opens"]] == ["tab"] and t["route"] == "/"
+    # a trigger that names its page wins over the PSD nesting
+    mp["units"]["tab"]["trigger"] = "click the rules icon (btn) on /spin"
+    assert compare.unit_plan(tmp_path, "tab", mp, manifests)["route"] == "/spin"
+    # explicit open steps: no resolution, no skip
+    mp["units"]["x"] = {"role": "tab", "open": {"route": "/story", "steps": [{"click": "[data-testid=next]", "times": 3}]}}
+    x = compare.unit_plan(tmp_path, "x", mp, manifests)
+    assert (x["route"], x["opens"], x["skip"], x["clicks"]) == ("/story", [], None, [{"click": "[data-testid=next]", "times": 3}])
+    assert compare.step_text(x["clicks"][0]) == "[data-testid=next] x3"
+
+
+def test_popup_frame_is_the_centred_px2res_stage():
+    from psd2ui import compare
+    assert compare.popup_frame(1920, 1080, 1920, 1080) == [0, 0, 1920, 1080]
+    assert compare.popup_frame(2560, 1080, 1920, 1080) == [320, 0, 1920, 1080]
+    assert compare.popup_frame(1024, 768, 1920, 1080) == [0, 96, 1024, 576]
+
+
+def test_mapped_data_texts_showing_other_content_are_noted_not_reported():
+    from psd2ui import compare
+    t = {"psd": 7, "content": "Lorem Ipsum", "box": [10, 10, 100, 20], "size": 20.0, "color": None,
+         "family": "Arial", "align": "left"}
+    targets = compare.mark_dynamic(([t], []), {"elements": {"u": {"t7": {"field": "reward.name"}}}}, "u")
+    [row] = compare.text_check(targets[0], [_dom_text("1000 Đá Quý", 10, 10, 100, 20)], 4)
+    assert row["issues"] == [] and "reward.name" in row["note"]
+    plain = dict(t, dynamic=None)
+    assert compare.text_check([plain], [], 4)[0]["issues"] == ["NOT FOUND in page"]
+
+
+def test_isolated_popup_viewports_skip_page_stage_and_background_checks(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from psd2ui import compare
+    ref = Image.new("RGB", (1920, 1080))
+    black = Image.fromarray(np.zeros((1080, 2560, 3), np.uint8))
+    cap = {"viewport": (2560, 1080), "rect": [320, 0, 1920, 1080], "scroll": [2560, 1080], "full": black,
+           "stage": ref, "texts": [], "images": [], "isolated": True}
+    [row] = compare.viewport_check(ref, [], [], ([], []), [cap], tmp_path, threshold=40, tol=4)
+    assert row["issues"] == [] and row["notes"] == []
+    [page] = compare.viewport_check(ref, [], [], ([], []), [dict(cap, isolated=False)], tmp_path, threshold=40, tol=4)
+    assert any("does not cover" in i for i in page["issues"])
