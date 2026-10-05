@@ -1,6 +1,6 @@
 [project]
 name = "psd2ui"
-version = "0.1.0"
+version = "0.2.0"
 description = "PSD -> assets + spec + LLM Flexbox/Grid layout + React/SCSS, verified against the PSD render"
 requires-python = ">=3.11"
 dependencies = [

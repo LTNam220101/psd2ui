@@ -434,7 +434,7 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         unit["reference"] = str(out / scr.slug / "reference.png") if kind == "screen" else str(out / slug / "reference.png")
         units.append(unit)
         for g in unit["states"]:
-            if len([u for u in units if u["kind"] == "state"]) + len([q for q in queue if q[1] == "state"]) >= 20:
+            if len([u for u in units if u["kind"] == "state"]) + len([q for q in queue if q[1] == "state"]) >= 32:
                 break
             sslug = pl.unique(f"{scr.slug}__{clean_name(g.name) or 'state'}")
             f = forced | {l.layer_id for l in lineage(g)}
