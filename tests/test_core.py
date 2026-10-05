@@ -320,3 +320,196 @@ def test_image_check_reports_moved_and_missing_images():
     rows = {r["id"]: r["issues"] for r in compare.image_check(regions, dom)}
     assert rows["a"] == [] and rows["b"] == ["box off by x+6 y+0 w+0 h+0px"]
     assert rows["c"][0].startswith("NOT FOUND") and "g" not in rows
+
+
+# ------------------------------------------------------------------ viewports
+
+def test_parse_viewports():
+    from psd2ui import compare
+    assert compare.parse_viewports("default") == compare.DEFAULT_VIEWPORTS
+    assert compare.parse_viewports("1366x768, 2560×1080") == [(1366, 768), (2560, 1080)]
+    import pytest
+    with pytest.raises(ValueError):
+        compare.parse_viewports("1366-768")
+
+
+def test_flat_bands_around_the_stage_mean_the_background_does_not_cover():
+    import numpy as np
+    from PIL import Image
+    from psd2ui import compare
+    a = np.full((100, 300, 3), 89, np.uint8)               # #595959 bands
+    a[:, 50:250] = np.random.default_rng(0).integers(0, 255, (100, 200, 3))
+    assert compare.bands_flat(Image.fromarray(a), [50, 0, 200, 100]) == "#595959"
+    a[:, :50] = np.random.default_rng(1).integers(0, 255, (100, 50, 3))   # covered by an image
+    a[:, 250:] = a[:, :50]
+    assert compare.bands_flat(Image.fromarray(a), [50, 0, 200, 100]) is None
+    assert compare.bands_flat(Image.fromarray(a), [0, 0, 300, 100]) is None  # no bands at 16:9
+
+
+def test_scaled_dom_is_checked_in_stage_px():
+    from psd2ui import compare
+    t = {"psd": 1, "content": "Hi", "box": [100, 100, 40, 20], "size": 20.0, "color": None, "family": "Arial",
+         "align": "left"}
+    d = _dom_text("Hi", 100 * 0.5, 100 * 0.5, 20, 10)
+    d["fontSize"] = 10.0
+    assert compare.text_check([t], compare._scaled([d], 0.5), 4)[0]["issues"] == []
+
+
+# ------------------------------------------------------------------ render: Photoshop bypass for plain layers
+
+def _plain_psd():
+    """40x30 RGB document with three 10x10 opaque red pixel layers side by side (ids 1-3)."""
+    from PIL import Image
+    from psd_tools import PSDImage
+    from psd_tools.api.layers import PixelLayer
+    from psd_tools.constants import Tag
+    psd = PSDImage.new("RGB", (40, 30))
+    for i in range(3):
+        layer = PixelLayer.frompil(Image.new("RGBA", (10, 10), (255, 0, 0, 255)), psd, f"l{i}", top=5, left=2 + 12 * i)
+        layer.tagged_blocks.set_data(Tag.LAYER_ID, i + 1)
+    return psd, list(psd)
+
+
+def test_only_plain_raster_jobs_bypass_photoshop():
+    from psd_tools.constants import BlendMode, Tag
+    from psd_tools.psd.descriptor import Bool, Descriptor
+    from psd2ui import render
+    job = {"hide": [], "show": [], "transparent": True, "crop": None}
+    psd, (a, b, c) = _plain_psd()
+    assert render.local_layers(psd, job) == [a, b, c]
+    assert render.local_layers(psd, {**job, "transparent": False}) is None  # artboard colour shows through
+    b.clipping = True
+    assert render.local_layers(psd, job) is None
+    assert render.local_layers(psd, {**job, "hide": [2]}) == [a, c]       # the job hides the clipped layer
+    b.clipping = False
+    c.blend_mode = BlendMode.SCREEN
+    assert render.local_layers(psd, job) is None
+    c.blend_mode = BlendMode.NORMAL
+    fx, shadow = Descriptor(classID=b"null"), Descriptor(classID=b"DrSh")
+    shadow[b"enab"], shadow[b"present"], fx[b"masterFXSwitch"], fx[b"DrSh"] = Bool(True), Bool(True), Bool(True), shadow
+    a.tagged_blocks.set_data(Tag.OBJECT_BASED_EFFECTS_LAYER_INFO, fx)
+    assert render.local_layers(psd, job) is None
+    assert render.local_layers(psd, {**job, "hide": [1]}) == [b, c]
+
+
+def test_local_composite_applies_opacity_inside_the_crop_rect():
+    from psd2ui import render
+    psd, (a, b, c) = _plain_psd()
+    b.opacity = 128
+    im = render._local(psd, {"hide": [], "show": [], "transparent": True, "crop": [10, 0, 40, 30]})
+    assert im.size == (30, 30)
+    assert im.getpixel((1, 5)) == (255, 0, 0, 255)  # a: x 2-11 -> crop x 0-1
+    assert im.getpixel((2, 5))[3] == 0
+    assert im.getpixel((4, 14)) == (255, 0, 0, 128)  # b: x 14-23 at half opacity
+
+
+# ------------------------------------------------------------------ mapping prefill heuristics
+
+def _g(gid, name, box, children):
+    return {"type": "group", "id": gid, "name": name, "box": box, "children": children}
+
+
+def _t(tid, content, box):
+    return {"type": "text", "id": tid, "content": content, "box": box, "css": {"font-size": f"{box[3]}px"}}
+
+
+def _i(iid, name, box, file=None):
+    return {"type": "image", "id": iid, "name": name, "box": box, **({"file": file} if file else {})}
+
+
+def _menu(gid, y=18):
+    return _g(gid, "Menu", [40, y, 1840, 90], [_i(f"{gid}_logo", "logo", [40, y, 80, 80]),
+                                              _t(f"{gid}_user", "FC USER1", [1700, y, 120, 20])])
+
+
+def _rank_row(gid, y, bar_w):
+    """Ranking row: rank, name, progress bar whose width depends on the score."""
+    return _g(gid, "1", [200, y, 300 + bar_w, 60], [_t(f"{gid}r", "1", [200, y + 15, 20, 25]),
+                                                    _t(f"{gid}n", "Team", [260, y + 15, 200, 30]),
+                                                    _i(f"{gid}b", "bar", [500, y, bar_w, 56])])
+
+
+def _units(tmp_path, *manifests):
+    from PIL import Image
+    import numpy as np
+    (tmp_path / "assets").mkdir()
+    Image.new("RGBA", (192, 108), (0, 0, 0, 190)).save(tmp_path / "assets/dim.png")
+    Image.fromarray(np.random.default_rng(0).integers(0, 255, (108, 192, 4), np.uint8)).save(tmp_path / "assets/photo.png")
+    (tmp_path / "spec.json").write_text('{"screens": []}')
+    for m in manifests:
+        (tmp_path / m["unit"]).mkdir()
+        (tmp_path / m["unit"] / "manifest.json").write_text(json.dumps(
+            {"size": [1920, 1080], "screen": m["unit"], "reference": "ref.png", **m}))
+
+
+def test_prefill_guesses_roles_header_lists_and_dynamic_texts(tmp_path):
+    rows = [_rank_row("g1", 300, 900), _rank_row("g2", 400, 700), _rank_row("g3", 500, 500), _rank_row("g4", 600, 300),
+            _g("g5", "you", [200, 700, 1200, 80], [_t("g5r", "9", [200, 720, 20, 25]),  # highlighted: taller
+                                                   _t("g5n", "Me", [260, 720, 200, 30]), _i("g5b", "bar", [500, 700, 900, 76])])]
+    rules = [_i("dim", "Color Fill 1", [0, 0, 1920, 1080], "assets/dim.png"),
+             _g("g20", "rules", [460, 160, 1000, 760], [_i("panel", "panel, remove-button", [460, 160, 1000, 760]),
+                                                       _t("t21", "Thể lệ", [900, 180, 120, 50]),
+                                                       _t("t22", "Rule one", [500, 300, 800, 40]),
+                                                       _t("t23", "Rule two", [500, 360, 800, 40]),
+                                                       _t("t24", "Rule three", [500, 420, 800, 40])])]
+    _units(tmp_path,
+           {"unit": "ev", "kind": "screen", "state_units": ["ev__rules", "ev__ok", "ev__spin", "ev__side"],
+            "tree": [_menu("g10"), _i("rules_btn", "THỂ LỆ", [1540, 70, 120, 40]),
+                     _g("g30", "Ranking", [200, 300, 1300, 480], rows), _t("t40", "Lượt chơi: 2", [100, 900, 200, 30])]},
+           {"unit": "ev__rules", "kind": "state", "tree": rules},
+           {"unit": "ev__ok", "kind": "state", "tree": [_g("g50", "box", [660, 340, 600, 400], [
+               _i("okpanel", "nền", [660, 340, 600, 400]), _t("t51", "Nhận thưởng thành công", [700, 400, 500, 50]),
+               _i("okbtn", "btn ok", [860, 640, 200, 60])])]},
+           {"unit": "ev__spin", "kind": "state", "tree": [_i("sbg", "bg", [0, 0, 1920, 1080], "assets/photo.png"),
+                                                          _menu("g60"), _t("t61", "x10", [900, 900, 60, 30])]},
+           {"unit": "ev__side", "kind": "state", "tree": [_i("sidebox", "box", [1200, 200, 600, 600]),
+                                                          _t("t71", "Side", [1250, 250, 100, 30])]})
+    data = mapping.prefill(tmp_path)
+    assert mapping.validate(tmp_path, data) == [] and "_prefilled" in data and data["background"] == "cover"
+    u = data["units"]
+    assert (u["ev"]["role"], u["ev"]["route"]) == ("screen", "/")
+    assert (u["ev__rules"]["role"], u["ev__rules"]["component"]) == ("modal", "ModalRules")  # 4 texts: not an alert
+    assert "`rules_btn`" in u["ev__rules"]["trigger"]                  # title 'Thể lệ' <- image 'THỂ LỆ'
+    assert (u["ev__ok"]["role"], u["ev__ok"]["alert_type"]) == ("alert", "success")
+    assert u["ev__spin"]["role"] == "tab"                              # own menu + photo backdrop
+    assert u["ev__side"]["role"] == "tab"                              # panel off centre: an in-page state
+    assert data["header"] == {"ev": "g10", "ev__spin": "g60"}
+    assert data["lists"]["ev"] == [{"field": "ranking", "elements": ["g1", "g2", "g3", "g4"],
+                                    "note": data["lists"]["ev"][0]["note"]}]
+    assert [a["delay"] for a in data["animations"]["ev"].values()] == [0.0, 0.06, 0.12, 0.18]
+    els = data["elements"]
+    assert els["ev"]["g10_user"]["field"] == "user.name" and els["ev"]["t40"]["field"] == "luotChoi"
+    assert els["ev"]["g1r"]["field"] == "ranking.value"
+    assert "t61" in els["ev__spin"] and "t22" not in els.get("ev__rules", {})
+
+
+def test_prefill_lists_need_regular_spacing_and_skip_navigation():
+    uneven = [_rank_row("g1", 300, 900), _rank_row("g2", 400, 700), _rank_row("g3", 650, 500)]
+    assert mapping._lists([_g("g9", "Ranking", [200, 300, 1300, 420], uneven)], []) == []
+    tabs = [_g(f"m{i}", "tab", [200 + 300 * i, 30, 270, 57], [_t(f"mt{i}", "TAB", [250 + 300 * i, 40, 100, 26])])
+            for i in range(4)]
+    menu = _g("g8", "Top", [40, 18, 1840, 90], [_g("g7", "items", [200, 30, 1170, 57], tabs)])
+    assert mapping._lists([menu], [menu]) == []                         # header items are navigation
+    assert [k["id"] for _, items in mapping._lists([menu], []) for k in items] == ["m0", "m1", "m2", "m3"]
+    grid = [_i(f"c{r}{c}", "card", [100 + 200 * c, 100 + 250 * r, 180, 230]) for r in range(2) for c in range(3)]
+    assert [k["id"] for _, items in mapping._lists(grid, []) for k in items] == ["c00", "c01", "c02", "c10", "c11", "c12"]
+
+
+def test_prefill_header_by_repeated_name_and_box_and_no_overwrite(tmp_path):
+    bar = lambda gid: _g(gid, "Top", [0, 0, 1920, 100], [_i(f"{gid}l", "logo", [0, 0, 100, 100])])
+    _units(tmp_path, {"unit": "a", "kind": "screen", "tree": [bar("g1")]},
+           {"unit": "b", "kind": "screen", "tree": [bar("g2"), _t("t1", "Body", [100, 500, 200, 30])]})
+    data = mapping.prefill(tmp_path)
+    assert data["header"] == {"a": "g1", "b": "g2"}
+    assert (data["units"]["b"]["role"], data["units"]["b"]["route"]) == ("page", "/b")
+    req = tmp_path / "REQ.md"
+    req.write_text("# Req")
+    (tmp_path / "mapping.json").write_text('{"units": {}}')
+    mapping.run(tmp_path, req, None, 0, log=lambda *_: None)
+    assert (tmp_path / "mapping.json").read_text() == '{"units": {}}'
+    assert "already exists, prefilled" not in (tmp_path / "MAPPING_TASK.md").read_text()
+    (tmp_path / "mapping.json").unlink()
+    mapping.run(tmp_path, req, None, 0, log=lambda *_: None)
+    assert json.loads((tmp_path / "mapping.json").read_text())["header"] == {"a": "g1", "b": "g2"}
+    assert "already exists, prefilled" in (tmp_path / "MAPPING_TASK.md").read_text()
+    assert mapping.validate(tmp_path, {"background": "stretch"}) == ["background 'stretch' (cover|fit)"]

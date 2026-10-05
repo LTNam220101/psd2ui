@@ -81,10 +81,14 @@ $P2U assets  <design.psd> --out design/<event> --prefix <event>_
 ## Step 2 — Map the requirement to the design
 
 ```bash
-$P2U map design/<event>            # writes design/<event>/MAPPING_TASK.md
+$P2U map design/<event>            # writes MAPPING_TASK.md + a prefilled mapping.json (first run only)
 ```
 
-Read MAPPING_TASK.md, open every unit's reference image, and write `design/<event>/mapping.json`:
+The first run prefills `design/<event>/mapping.json` with deterministic guesses, each with a `note` explaining it
+(component names, roles, header per page unit, lists, dynamic-looking texts, `"background": "cover"`). Read
+MAPPING_TASK.md, open every unit's reference image, then **correct and complete** that file with the requirement
+(rename components, fix roles, remove static texts flagged as dynamic, add `requirement_screen`, triggers, split,
+animations, questions) and delete the `_prefilled` key. It is never overwritten once it exists. The fields:
 - `units`: component names, route, `role`:
   - `screen` / `tab` / `page` → a page component;
   - `modal` (content popup: rules, history, missions, reward lists) → the project's `<Modal>`, component `Modal<Name>`;
@@ -158,8 +162,11 @@ npm run generate-css                      # or: bun run generate-css / node tool
   files are kept unless `--force`).
 - Header (mapping `header`) → `src/layouts/Header.tsx` + `Header.module.scss`: `<header>` at its stage position,
   `z-index: 500`, removed from the pages. The project's existing `Header.tsx` is kept unless `--force`.
-- Event background (the main screen's) → a `// psd2ui:background` block for `#main-body` in `_base.scss`; pages
-  with the same background get `.stage { background: transparent }`, pages with their own backdrop keep it.
+- Event background (the main screen's) → a `// psd2ui:background` block in `_base.scss`: exact on `#main-body`, and
+  by default (`"background": "cover"` in mapping.json) the same image covers the whole screen on `body`, so non-16:9
+  screens show no grey bands. `"background": "fit"` keeps it inside 1920×1080 (special backgrounds; the user handles
+  those). Pages with the same background get `.stage { background: transparent }`, pages with their own backdrop
+  keep it.
 - Modals → `src/components/Modal/Modal<Name>.tsx` (wraps the project's `<Modal>`).
 - Popup styles (modal + alert) → a `// psd2ui:<unit>` block in `src/styles/base/_modal.scss`, replaced on re-install.
 - Alerts → `design/<event>/react/alerts/<unit>.md` holds the exact `showSuccess/showError/showConfirm(...)` call.
@@ -189,15 +196,19 @@ npm run generate-css                      # or: bun run generate-css / node tool
 
 ```bash
 $P2U verify --ref design/<event>/<unit>/reference.png --url http://localhost:5173/<route> \
-    --manifest design/<event>/<unit>/manifest.json --project . [--click "<selector>"]
+    --manifest design/<event>/<unit>/manifest.json --project . --viewports default [--click "<selector>"]
 ```
 
 The report checks every text (ink box, size, colour, font) and every image (the element showing that file must
-have the PSD box within 2px); repeated texts/icons are paired with the copy at their own place. Popup/state units:
-open them with `--click` and compare against their own `reference.png` + `manifest.json` (popup elements only). The
-reference is the popup on black while the app dims the page behind it: judge the popup area and the text/image tables,
-not the overall percentage. Do not move on while the report lists text or image issues, or a layer with unexplained
-mismatch (dynamic data and animation are explained).
+have the PSD box within 2px); repeated texts/icons are paired with the copy at their own place. `--viewports default`
+repeats the checks at 1366×768, 2560×1080, 2340×1080 and 1024×768 in stage px: a row that is fine at 1920×1080 but
+off there is a value that does not scale (raw `px` instead of `px2res`); it also flags texts that wrap differently,
+page scrolling, a cut-off stage and flat bands around the stage (background not covering the screen; add
+`--background-fit` when the mapping says `fit`). Popup/state units: open them with `--click` and compare against
+their own `reference.png` + `manifest.json` (popup elements only). The reference is the popup on black while the app
+dims the page behind it: judge the popup area and the text/image tables, not the overall percentage. Do not move on
+while the report lists text, image or viewport issues, or a layer with unexplained mismatch (dynamic data and
+animation are explained).
 
 ## Rules
 

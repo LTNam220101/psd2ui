@@ -232,6 +232,141 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
     return shot, texts, images, notes, anims
 
 
+DEFAULT_VIEWPORTS = [(1366, 768), (2560, 1080), (2340, 1080), (1024, 768)]  # laptop, 21:9, phone landscape, 4:3
+
+
+def parse_viewports(spec: str) -> list[tuple[int, int]]:
+    """'default' or '1366x768,2560x1080' -> [(w, h), …]."""
+    if spec.strip() == "default":
+        return list(DEFAULT_VIEWPORTS)
+    out = []
+    for part in spec.split(","):
+        m = re.fullmatch(r"\s*(\d+)\s*[x×]\s*(\d+)\s*", part)
+        if not m:
+            raise ValueError(f"viewport {part!r}: expected WxH, e.g. 1366x768")
+        out.append((int(m.group(1)), int(m.group(2))))
+    return out
+
+
+def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: int, freeze: bool) -> list[dict]:
+    """The page loaded fresh at each viewport (px2res switches vh/vw by media query): stage screenshot, the whole
+    viewport (for the bands around the stage), DOM texts/images, the stage rect and the scroll size."""
+    from playwright.sync_api import sync_playwright
+
+    out = []
+    with sync_playwright() as p:
+        browser = _launch(p)
+        for vw, vh in viewports:
+            page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=1)
+            _load(page, url)
+            for sel in clicks or []:
+                page.click(sel)
+                page.wait_for_timeout(300)
+            page.wait_for_timeout(wait)
+            if freeze:
+                page.evaluate(FREEZE_JS)
+                page.wait_for_timeout(100)
+            sel = selector or next((c for c in ("#main-body", ".stage") if page.query_selector(c)), None)
+            anim = "disabled" if freeze else "allow"
+            rect = page.evaluate("(s) => { const r = (s && document.querySelector(s) || document.body)"
+                                 ".getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }", sel)
+            scroll = page.evaluate("() => { const e = document.scrollingElement || document.documentElement;"
+                                   " return [e.scrollWidth, e.scrollHeight]; }")
+            full = Image.open(io.BytesIO(page.screenshot(animations=anim))).convert("RGB")
+            stage = (Image.open(io.BytesIO(page.locator(sel).first.screenshot(animations=anim))).convert("RGB")
+                     if sel else full)
+            out.append({"viewport": (vw, vh), "selector": sel, "rect": rect, "scroll": scroll, "full": full,
+                        "stage": stage, "texts": page.evaluate(TEXTS_JS, sel), "images": page.evaluate(IMAGES_JS, sel)})
+            page.close()
+        browser.close()
+    return out
+
+
+def _scaled(entries: list[dict], s: float) -> list[dict]:
+    """DOM measurements at a scaled stage -> stage px, so the PSD checks apply unchanged."""
+    out = []
+    for d in entries:
+        e = dict(d)
+        for k in ("x", "y", "w", "h"):
+            e[k] = d[k] / s
+        if "fontSize" in d:
+            e["fontSize"] = d["fontSize"] / s
+        out.append(e)
+    return out
+
+
+def bands_flat(full: Image.Image, rect) -> str | None:
+    """Colour (#rrggbb) when the screen area around the stage is one flat colour (event background not covering
+    the viewport), else None. Bands thinner than 4px are rounding, not letterbox."""
+    W, H = full.size
+    x, y, w, h = (round(v) for v in rect)
+    a = np.asarray(full).astype(np.int16)
+    parts = [a[:, :max(0, x)], a[:, min(W, x + w):], a[:max(0, y), :], a[min(H, y + h):, :]]
+    parts = [p.reshape(-1, 3) for p in parts if p.size and min(p.shape[:2]) >= 4]
+    if not parts:
+        return None
+    px = np.concatenate(parts)
+    if float(px.std(axis=0).max()) < 3.0:
+        return "#%02x%02x%02x" % tuple(int(v) for v in px.mean(axis=0))
+    return None
+
+
+def viewport_check(ref: Image.Image, base_texts: list[dict], base_images: list[dict], targets, caps: list[dict],
+                   out: Path, *,
+                   threshold: int, tol: float, cover: bool = True) -> list[dict]:
+    """Per viewport: stage scale, pixel mismatch vs the PSD, text/image checks in stage px, texts that wrap
+    differently than at 1920x1080, page scrolling, stage cut off, and the bands around the stage."""
+    t_texts, t_regions = targets if targets else ([], [])
+    base_h = {r["psd"]: r.get("dom_h") for r in base_texts if r.get("dom_h")}
+    rows = []
+    for c in caps:
+        vw, vh = c["viewport"]
+        x, y, w, h = c["rect"]
+        s = w / ref.width if ref.width else 1.0
+        tag = f"{vw}x{vh}"
+        d = out / "viewports" / tag
+        d.mkdir(parents=True, exist_ok=True)
+        shot = c["stage"].resize(ref.size, Image.LANCZOS) if c["stage"].size != ref.size else c["stage"]
+        mism = np.abs(np.asarray(ref).astype(np.int16) - np.asarray(shot).astype(np.int16)).max(axis=2) > threshold
+        half = (ref.width // 2, ref.height // 2)
+        comp = Image.new("RGB", (half[0], half[1] * 2), "black")
+        comp.paste(ref.resize(half, Image.LANCZOS), (0, 0))
+        comp.paste(shot.resize(half, Image.LANCZOS), (0, half[1]))
+        comp.save(d / "compare.png")
+        c["full"].save(d / "screen.png")
+        issues, notes = [], []
+        if abs(h / ref.height - s) > 0.01:
+            issues.append(f"stage not scaled uniformly ({w:.0f}x{h:.0f})")
+        if x < -1 or y < -1 or x + w > vw + 1 or y + h > vh + 1:
+            issues.append(f"stage cut off (at {x:.0f},{y:.0f} size {w:.0f}x{h:.0f})")
+        if c["scroll"][0] > vw + 1 or c["scroll"][1] > vh + 1:
+            issues.append(f"page scrolls ({c['scroll'][0]}x{c['scroll'][1]})")
+        flat = bands_flat(c["full"], c["rect"])
+        if flat:
+            (issues if cover else notes).append(f"bands around the stage are flat {flat}"
+                                                + (": the event background does not cover the screen" if cover
+                                                   else " (background fit)"))
+        texts = text_check(t_texts, _scaled(c["texts"], s), tol) if t_texts else []
+        images = image_check(t_regions, _scaled(c["images"], s)) if t_regions else []
+        wraps = [t for t in texts if t.get("dom_h") and base_h.get(t["psd"])
+                 and abs(t["dom_h"] - base_h[t["psd"]]) > 0.5 * t["psd_size"]]
+        for t in wraps:
+            t["issues"].append(f"wraps differently than at 1920x1080 (height {base_h[t['psd']]:.0f} -> {t['dom_h']:.0f})")
+        base_ok = {r["psd"] for r in base_texts if not r["issues"]}
+        base_ok_i = {r["id"] for r in base_images if not r["issues"]}
+        hint = "fine at 1920x1080: a value that does not scale (px instead of px2res?)"
+        for t in texts:
+            if t["issues"] and t["psd"] in base_ok:
+                t["issues"].append(hint)
+        for r in images:
+            if r["issues"] and r["id"] in base_ok_i:
+                r["issues"].append(hint)
+        rows.append({"viewport": tag, "scale": round(s, 3), "mismatch_pct": round(float(mism.mean() * 100), 2),
+                     "issues": issues, "notes": notes, "texts": [t for t in texts if t["issues"]],
+                     "images": [r for r in images if r["issues"]], "n_texts": len(texts), "n_images": len(images)})
+    return rows
+
+
 def record_motion(url: str, size: tuple[int, int], dest: Path, seconds: float = 4.0, fps: int = 8) -> Path:
     """Animated GIF (half size) of the page playing, plus a 6-frame contact sheet (dest .png) for quick review.
     Hovers the first hover-animated element halfway through."""
@@ -325,6 +460,7 @@ def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict
         partial_hit = id(t) in partial
         size = t["size"]
         row["size"] = f"{d['fontSize']:.1f} / {size:.1f}"
+        row["dom_h"], row["psd_size"] = round(d["h"], 1), size
         if all(abs(d["fontSize"] - s) > max(1.0, s * 0.03) for s in t.get("sizes") or [size]):
             row["issues"].append(f"font-size {d['fontSize']:.1f}px, PSD {size:.1f}px")
         got = css_hex(d["fill"]) or css_hex(d["color"])
@@ -394,7 +530,10 @@ def image_check(regions: list[dict], dom: list[dict], tol_px: float = 2.0) -> li
 
 def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | None = None,
         targets: tuple[list[dict], list[dict]] | None = None, selector: str | None = None, clicks=(),
-        wait: int = 800, freeze: bool = True, threshold: int = 40, tol: float = 4.0, log=print) -> dict:
+        wait: int = 800, freeze: bool = True, threshold: int = 40, tol: float = 4.0, viewports=(),
+        cover: bool = True, log=print) -> dict:
+    """viewports: extra screen sizes checked after the reference size (the app scales the stage with px2res);
+    cover: the event background must fill the screen around the stage."""
     ref = Image.open(ref_path).convert("RGB")
     (out / "regions").mkdir(parents=True, exist_ok=True)
     for f in (out / "regions").glob("*.png"):
@@ -456,6 +595,11 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
         if not shot_path:
             images = image_check(t_regions, dom_images)
 
+    vps = []
+    if viewports and url:
+        caps = capture_viewports(url, viewports, selector, clicks, wait, freeze)
+        vps = viewport_check(ref, texts, images, targets, caps, out, threshold=threshold, tol=tol, cover=cover)
+
     bad = [t for t in texts if t["issues"]]
     lines = [f"# UI compare — {ref_path}", "",
              f"Overall mismatch: **{overall:.2f}%** of pixels (channel diff > {threshold}).  ",
@@ -470,6 +614,18 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
         lines += ["", "## Worst elements", "", "| id | name | box x,y,w,h | mismatch |", "|---|---|---|---|"]
         lines += [f"| {r['id']} | {r['name'][:40]} | {','.join(map(str, r['box']))} | {r['mismatch_pct']}% |"
                   for r in regions[:15]]
+    if vps:
+        bad_v = [v for v in vps if v["issues"] or v["texts"] or v["images"]]
+        lines += ["", f"## Viewports — {len(bad_v)} of {len(vps)} with problems "
+                  "(stage px; `viewports/<WxH>/compare.png` = PSD / page, `screen.png` = whole screen)", "",
+                  "| viewport | scale | mismatch | texts off | images off | issues |", "|---|---|---|---|---|---|"]
+        lines += [f"| {v['viewport']} | {v['scale']} | {v['mismatch_pct']}% | {len(v['texts'])}/{v['n_texts']} | "
+                  f"{len(v['images'])}/{v['n_images']} | {'; '.join(v['issues'] + v['notes']) or 'ok'} |" for v in vps]
+        for v in bad_v:
+            det = [f"#{t['psd']} {t['text']}: {'; '.join(t['issues'])}" for t in v["texts"][:8]]
+            det += [f"{r['id']} {r['file']}: {'; '.join(r['issues'])}" for r in v["images"][:8]]
+            if det:
+                lines += ["", f"{v['viewport']}:"] + [f"- {x}" for x in det]
     if images:
         bad_i = [r for r in images if r["issues"]]
         lines += ["", f"## Image check — {len(bad_i)} of {len(images)} images off (box within 2px)", ""]
@@ -485,11 +641,13 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
                          f"{'; '.join(t['issues']) or 'ok'} |")
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     report = {"overall_mismatch_pct": round(overall, 2), "notes": notes, "regions": regions, "texts": texts,
-              "images": images, "motion": anims}
+              "images": images, "motion": anims, "viewports": vps}
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     bad_motion = sum(1 for a in anims if a["problems"])
     log(f"verify: mismatch {overall:.2f}%" + (f", text issues {len(bad)}/{len(texts)}" if texts else "")
         + (f", image issues {sum(1 for r in images if r['issues'])}/{len(images)}" if images else "")
+        + (f", viewports {sum(1 for v in vps if v['issues'] or v['texts'] or v['images'])}/{len(vps)} with problems"
+           if vps else "")
         + (f", motion {len(anims)} animated / {bad_motion} broken" if anims else "")
         + f" -> {out / 'report.md'}")
     return report

@@ -211,9 +211,14 @@ def cmd_react(a) -> list[Path]:
     if shared_bg:
         blk = rdir / "base_scss" / "background.scss"
         blk.parent.mkdir(parents=True, exist_ok=True)
-        blk.write_text("// psd2ui:background begin — generated, re-run `psd2ui install` to update\n"
-                       f"#main-body {{\n  background-image: url(/images/{Path(shared_bg).name});\n"
-                       "  background-size: 100% 100%;\n}\n// psd2ui:background end\n", encoding="utf-8")
+        url = f"/images/{Path(shared_bg).name}"
+        # stage: exact (content is aligned to it); body: the same image covering the bands a non-16:9 screen
+        # leaves around the stage. mapping "background": "fit" keeps it inside 1920x1080 (special backgrounds).
+        cover = (f"body {{\n  background: url({url}) center / cover no-repeat;\n}}\n"
+                 if mp.get("background", "cover") == "cover" else "")
+        blk.write_text("// psd2ui:background begin — generated, re-run `psd2ui install` to update\n" + cover
+                       + f"#main-body {{\n  background-image: url({url});\n  background-size: 100% 100%;\n}}\n"
+                       "// psd2ui:background end\n", encoding="utf-8")
         log(f"event background {Path(shared_bg).name} -> {blk} (for src/styles/base/_base.scss)")
     return written
 
@@ -334,7 +339,8 @@ def cmd_verify(a) -> None:
     compare.run(ref, Path(a.out) if a.out else ref.parent / "verify", url=a.url,
                 shot_path=Path(a.shot) if a.shot else None, targets=targets, selector=a.selector,
                 clicks=a.click or [], wait=a.wait, freeze=a.animations == "freeze", threshold=a.threshold,
-                tol=a.tol, log=log)
+                tol=a.tol, viewports=compare.parse_viewports(a.viewports) if a.viewports else (),
+                cover=not a.background_fit, log=log)
 
 
 def cmd_run(a) -> None:
@@ -430,6 +436,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--animations", choices=["freeze", "keep"], default="freeze")
     p.add_argument("--threshold", type=int, default=40)
     p.add_argument("--tol", type=float, default=4.0)
+    p.add_argument("--viewports", help="also check these screen sizes: 'default' (1366x768, 2560x1080, 2340x1080, "
+                   "1024x768) or a list like 1366x768,2560x1080 (needs --url)")
+    p.add_argument("--background-fit", action="store_true",
+                   help="the event background stays inside the stage: flat bands around it are not an issue")
     p.add_argument("--out")
     p = sub.add_parser("bench", help="benchmark extract+assets on PSDs, reconstruction accuracy, regression check")
     p.add_argument("psds", nargs="+")

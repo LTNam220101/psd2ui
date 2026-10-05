@@ -1,8 +1,8 @@
 """Content-addressed cache for render jobs.
 
 A job's key covers everything that decides its pixels: the PSD file (size + mtime), the job itself (visibility
-changes, crop, artboard, transparency), the renderer and the renderer script. Re-running `assets` after a
-`split` or a rule change only sends the new/changed jobs to Photoshop.
+changes, crop, artboard, transparency, composed locally or by the renderer), the renderer and the renderer script.
+Re-running `assets` after a `split` or a rule change only sends the new/changed jobs to Photoshop.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ class RenderCache:
         self.hits = 0
 
     def key(self, job: dict) -> str:
-        spec = {k: job.get(k) for k in ("hide", "show", "transparent", "crop", "screen")}
+        spec = {k: job.get(k) for k in ("hide", "show", "transparent", "crop", "screen", "local")}
         raw = self.base + "|" + json.dumps(spec, sort_keys=True)
         return hashlib.sha1(raw.encode()).hexdigest()
 

@@ -161,6 +161,17 @@ font families/weights come from the project's `@font-face` rules and preview use
 - The main screen's background is the event background: `react` writes a `// psd2ui:background` block for
   `#main-body` (installed into `src/styles/base/_base.scss`), and every page whose background has the same pixels gets
   `.stage { background: transparent }`. Pages with their own backdrop keep it.
+- By default (`"background": "cover"`) the block also puts the image on `body` with `cover`, so screens that are not
+  16:9 show the event background around the stage instead of grey bands (the stage keeps its exact copy, so content
+  stays aligned; at the stage edge the two copies meet at different scales). `"background": "fit"` leaves `body` alone.
+
+## Screen sizes
+
+`psd2ui verify … --viewports default` (or `1366x768,2560x1080`) reloads the app at each size and repeats the text and
+image checks in stage px (px2res scales the whole stage; DOM boxes are divided by the scale). Per size: scale, pixel
+mismatch vs the PSD, texts/images off (a row fine at 1920×1080 but off here = a value that does not scale), texts that
+wrap differently, page scrolling, stage cut off, flat bands around the stage (`--background-fit` turns that into a
+note). Output: a table in `report.md`, `viewports/<WxH>/compare.png` and `screen.png`. ≈5 s per size.
 
 ## Draft layout
 
@@ -175,10 +186,25 @@ already matches the PSD instead of copying numbers by hand (`--no-draft` to skip
 Measured on 3 PSDs (10 units, 89 texts, fonts from FCM.challenge): 0 text issues, pixel mismatch 0–4.2 %, 12–27 s
 per PSD, no tokens. Popup units (`role` modal/alert) get no draft yet (they need the Modal/sweetalert skeleton).
 
+## Prefilled mapping
+
+`psd2ui map DIR` (agent mode) writes `mapping.json` prefilled with deterministic guesses when it does not exist yet
+(never overwritten): component names, roles (main screen `/`; hidden groups → `modal` / `alert` when they are one
+centred panel, else `tab`), the header per page unit, lists (≥3 identical evenly spaced siblings, fade-up stagger),
+dynamic-looking texts (numbers, x10, dates, %, `Label: value`, user name) and `"background": "cover"`. Each guess has
+a `note`; the top-level `_prefilled` key marks it unreviewed and `map --check` keeps reminding until it is removed.
+FIX 1308: 5 units with the right roles, both headers (g426, g293), 3 lists, 22 fields. Known misses: static texts with
+numbers flagged as dynamic, perspective carousels not seen as lists, every hidden in-page state becomes `tab`.
+
 ## Speed and regression
 
 - Render cache `<out>/.cache/render`: re-running `assets` renders only new/changed jobs (1STFCM_WEBPHASE3: cold 27 s,
   re-run 1 s, after an 11-layer split 13/27 jobs rendered).
+- Plain jobs skip Photoshop: when everything a job shows is plain pixel / embedded smart-object / shape layers
+  (normal blend, no effects, clipping, adjustments, blend-if, smart filters; pass-through/normal groups at 100 %), the
+  stored pixels are composed locally (`photoshop: N job(s), M composed locally`). Checked against Photoshop on 8 PSDs:
+  max 1–2 levels, worst case 8 alpha levels on 7 edge pixels of a shape; assets stage 16–39 % faster
+  (1STFCM_WEBPHASE3 cold 40 s → 17.5 s, FIX 1308 83 s → 65 s, FX SVD 86 s → 61.5 s). `PSD2UI_NO_BYPASS=1` disables it.
 - `psd2ui bench A.psd … [--save-baseline F | --baseline F]`: per-stage timings and a reconstruction check (assets
   pasted back vs the Photoshop reference, text masked); exits 1 on regression. `bench/baseline.json` holds 8 PSDs.
 - Long Photoshop runs print progress; no new render for `PSD2UI_PS_STALL` s (default 300) is reported as a hang.

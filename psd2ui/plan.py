@@ -456,9 +456,12 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         j["screen"] = None if whole else s.layer_id
     rc = RenderCache(out, psd_path, renderer)
     jobs = [j for _, j in all_jobs]
+    n_local = render.mark_local(renderer, psd, jobs)
     todo = sum(1 for j in jobs if not (rc.dir / f"{rc.key(j)}.png").exists())
     log(f"plan: {len(units)} unit(s), {len(all_jobs)} render job(s) ({len(all_jobs) - todo} cached), "
         f"renderer={renderer}")
+    if renderer == "photoshop":
+        log(f"photoshop: {len(jobs) - n_local} job(s), {n_local} composed locally")
     if (out / "assets").is_dir():  # re-cut: drop images of the previous plan
         for f in (out / "assets").iterdir():
             if f.is_file():

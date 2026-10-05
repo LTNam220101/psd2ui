@@ -6,6 +6,9 @@ RGBA render of each job's crop rect (whole canvas without crop), one at a time:
   adjustment layers, smart objects, blend modes are rendered by Photoshop itself).
 - psd-tools: headless fallback. Approximate: psd-tools does not render every effect (e.g. drop
   shadows) or adjustment exactly; results carry a warning.
+- local: jobs marked "local" by `mark_local` show only plain raster layers (normal blend, no effects, clipping,
+  adjustments, blend-if, smart filters...). Their pixels are stored in the PSD as-is, so composing them here gives
+  Photoshop's render without a Photoshop round trip.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from psd_tools.constants import BlendMode, Tag
 
 from . import psd as P
 
@@ -141,14 +145,112 @@ def _psdtools(psd, jobs: list[dict]) -> Iterator[tuple[int, Image.Image | str]]:
             yield i, f"psd-tools composite failed: {e}"
 
 
+LOCAL_KINDS = {"pixel", "smartobject", "shape"}
+
+
+def _plain(l) -> bool:
+    """Nothing on the layer changes how its stored pixels reach the canvas, other than opacity, fill and a pixel
+    mask (applied by `_local`). Hidden dependencies (blend-if ranges, knockout, channel restrictions, vector masks,
+    smart filters, linked smart objects) all disqualify, even when Photoshop would render them as a no-op. Shape
+    layers store their rendered fill + stroke, so their own vector mask is already in the pixels; but a live-shape
+    stroke ignores Fill opacity (measured: alpha 238 vs 215 at fill 230), so they need fill 100%."""
+    if l.clipping or l.has_effects() or (l.has_vector_mask() and l.kind != "shape"):
+        return False
+    br = l._record.blending_ranges  # blend-if sliders; default (0, 65535) = black 0-0, white 255-255
+    ranges = [*br.composite_ranges, *(r for c in br.channel_ranges for r in c)] if br is not None else []
+    if any(r != (0, 65535) for r in ranges):
+        return False
+    tb = l.tagged_blocks
+    if tb.get_data(Tag.KNOCKOUT_SETTING) or tb.get_data(Tag.CHANNEL_BLENDING_RESTRICTIONS_SETTING):
+        return False
+    if l.has_mask() and not l.mask.disabled and (l.mask.parameters or l.mask.has_real()):
+        return False  # density / feather / combined vector mask
+    if l.is_group():
+        return (l.blend_mode in (BlendMode.PASS_THROUGH, BlendMode.NORMAL) and l.opacity == 255
+                and not (l.has_mask() and not l.mask.disabled))
+    if l.kind not in LOCAL_KINDS or l.blend_mode != BlendMode.NORMAL:
+        return False
+    if l.kind == "smartobject":
+        so = l.smart_object
+        return so.kind == "data" and b"filterFX" not in so._config.data
+    return l.kind != "shape" or l.fill_opacity == 255
+
+
+def local_layers(psd, job: dict) -> list | None:
+    """The layers a job renders, bottom -> top, when all of them can be composed exactly without Photoshop; else
+    None. Walks the document with the job's visibility (show, then hide, like render.jsx), so whatever the job keeps
+    (clipped layers, adjustments above, ancestors' blending) is checked, not assumed."""
+    if not job.get("transparent") or psd.color_mode != 3 or psd.depth != 8:
+        return None  # opaque jobs show the artboard colour; other modes are converted by Photoshop
+    hide, show = set(job.get("hide", [])), set(job.get("show", []))
+    out: list = []
+
+    def walk(container) -> bool:
+        for l in container:
+            if not ((l.visible or l.layer_id in show) and l.layer_id not in hide):
+                continue
+            if not _plain(l) or (l.is_group() and not walk(l)):
+                return False
+            if not l.is_group():
+                out.append(l)
+        return True
+    return out if walk(psd) else None
+
+
+def _local(psd, job: dict) -> Image.Image | str:
+    """Compose the job's plain layers over transparency: stored pixels (no ICC conversion, like Photoshop's PNG),
+    alpha x pixel mask x opacity x fill, normal blend."""
+    layers = local_layers(psd, job)
+    if layers is None:
+        return "job is not composable locally"
+    x0, y0, x1, y1 = job["crop"] or (0, 0, psd.width, psd.height)
+    canvas = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+    for l in layers:
+        im = l.topil(apply_icc=False) if l.has_pixels() else None
+        if im is None or l.left >= x1 or l.top >= y1 or l.right <= x0 or l.bottom <= y0:
+            continue
+        a = np.asarray(im.convert("RGBA")).copy()
+        k = np.full(a.shape[:2], l.opacity * l.fill_opacity / 255 ** 2)
+        if l.has_mask() and not l.mask.disabled:
+            m = l.mask.topil(real=False, layer_sized=True, apply_icc=False)
+            k = k * (np.asarray(m, dtype=np.float64) / 255 if m is not None else l.mask.background_color / 255)
+        a[..., 3] = np.rint(a[..., 3] * k).astype(np.uint8)
+        src = Image.fromarray(a, "RGBA")
+        # clip to the canvas: alpha_composite takes no negative destinations
+        cx, cy = max(x0, l.left), max(y0, l.top)
+        src = src.crop((cx - l.left, cy - l.top, min(x1, l.right) - l.left, min(y1, l.bottom) - l.top))
+        canvas.alpha_composite(src, (cx - x0, cy - y0))
+    return canvas
+
+
+def mark_local(renderer: str, psd, jobs: list[dict]) -> int:
+    """Flag Photoshop jobs that `_local` reproduces exactly (job["local"] = True, part of the cache key); returns how
+    many. PSD2UI_NO_BYPASS=1 sends every job to Photoshop."""
+    if renderer != "photoshop" or os.environ.get("PSD2UI_NO_BYPASS"):
+        return 0
+    for j in jobs:
+        if local_layers(psd, j) is not None:
+            j["local"] = True
+    return sum(1 for j in jobs if j.get("local"))
+
+
 def render(renderer: str, psd_path: Path, psd, jobs: list[dict], log=lambda m: None
            ) -> Iterator[tuple[int, Image.Image | str]]:
     """Render visibility jobs; yields (job index, image | error message), not necessarily in job order.
-    job = {"hide": [ids], "show": [ids], "transparent": bool, "crop": [x0, y0, x1, y1] | None}; the image covers the
-    crop rect (whole canvas without crop)."""
-    if not jobs:
-        return iter(())
-    return _photoshop(psd_path, jobs, log) if renderer == "photoshop" else _psdtools(psd, jobs)
+    job = {"hide": [ids], "show": [ids], "transparent": bool, "crop": [x0, y0, x1, y1] | None, "local": bool}; the
+    image covers the crop rect (whole canvas without crop). "local" jobs are composed here, the rest by the backend."""
+    rest = []
+    for i, j in enumerate(jobs):
+        if j.get("local"):
+            yield i, _local(psd, j)
+        else:
+            rest.append(i)
+    if not rest:
+        return
+    sub = [jobs[i] for i in rest]
+    backend = _photoshop(psd_path, sub, log) if renderer == "photoshop" else _psdtools(psd, sub)
+    for k, im in backend:
+        yield rest[k], im
 
 
 def save_image(im: Image.Image, dest: Path, webp_quality: int = 90) -> list[str]:

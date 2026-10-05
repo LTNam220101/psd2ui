@@ -10,6 +10,7 @@ Produces <out>/mapping.json:
   "split":    [<psd layer id> | {"id": <psd layer id>, "name": "reward"}, …],
   "animations": {"<unit>": {"<element or group id>": {"preset": "float", "trigger": "idle|enter|hover", "delay": 0.2}}},
   "header":   {"<unit>": "<group or element id of the persistent header in that unit>"},
+  "background": "cover|fit",
   "questions": ["design vs requirement conflicts / gaps"]
 }
 - elements: texts/images whose content comes from data (counters, names, dates, rewards) -> `data-field`
@@ -21,9 +22,13 @@ Produces <out>/mapping.json:
 - animations: motion plan (presets from motion.py). Requirement-specified effects first, then the defaults by
   role. Something baked inside a merged image can only move on its own after a split.
 - header: the persistent site header per page unit -> one shared Header component (`react`), removed from pages.
+- background: "cover" (default) = the event background also fills the viewport bands outside the 16:9 stage;
+  "fit" = it stays inside the 1920x1080 stage (only when the design/requirement says so).
 
 Two ways to produce it:
-  - agent (Claude Code / Codex / omp): `psd2ui map DIR` writes MAPPING_TASK.md, the agent writes mapping.json
+  - agent (Claude Code / Codex / omp): `psd2ui map DIR` writes MAPPING_TASK.md and, when DIR has no mapping.json
+    yet, a prefilled one (`prefill`: deterministic guesses from the layer trees, marked by a `_prefilled` key) that
+    the agent corrects and completes instead of writing ids from scratch
   - API: `psd2ui map DIR --model provider:id`
 """
 
@@ -33,16 +38,17 @@ import json
 import re
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageStat
 
-from . import llm, motion
+from . import llm, motion, plan
+from . import psd as P
 
 TASK = """# Map the requirement to the design
 
 You are preparing a Photoshop design for implementation. Connect the requirement document with the cut design
 and write the result to `{mapping_path}` (JSON, schema below). Do not invent requirements: if something in the
 design is not covered by the requirement (or the other way round), put it in "questions".
-
+{prefilled}
 ## Requirement ({req_path})
 
 {requirement}
@@ -66,6 +72,7 @@ Each unit becomes one React component. Look at each reference image before decid
   "animations": {{"<unit>": {{"<element or group id>": {{"preset": "<preset>", "trigger": "idle|enter|hover",
                                                      "delay": 0.0, "note": "why"}}}}}},
   "header":   {{"<unit>": "<id of the group (or image) that is the persistent header in that page unit>"}},
+  "background": "cover",
   "questions": ["…"]
 }}
 ```
@@ -85,6 +92,8 @@ Rules:
 - "header": the persistent site header shown on every page (logo, nav tabs, user info, rules/history buttons), one id
   per page unit (screen/tab/page). It becomes one shared Header component and is removed from the pages. Omit it when
   the design has no persistent header.
+- "background": "cover" (default: the event background also fills the viewport outside the 16:9 stage); "fit" only
+  when the design/requirement says the background must stay inside the 1920x1080 stage.
 - "animations": the motion plan. Effects named in the requirement come first; otherwise follow the defaults below.
   One entry per id; for a second preset (e.g. hover on a pulsing button) use the id of its group.
   To animate something that is baked into a merged image (a star inside an artwork), split it first.
@@ -164,14 +173,321 @@ def load(out: Path) -> dict:
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
 
-def task_text(out: Path, req_path: Path, answer_hint: str) -> str:
+# ------------------------------------------------------------------ prefill: deterministic first guess (agent mode)
+
+PREFILLED = ("Guesses from the layer trees by `psd2ui map` (component names, roles, header, lists, dynamic-looking "
+             "texts, list animations): review every entry against the requirement and the reference images, correct "
+             "and complete it, then delete this key.")
+PREFILLED_TASK = """
+`{mapping_path}` already exists, prefilled with deterministic guesses from the layer trees (key `_prefilled`; every
+guess has a "note" saying why). Edit it in place instead of writing from scratch: open the reference images, correct
+and complete every entry with the requirement (requirement_screen, triggers, data fields, split, questions; remove
+wrong lists/elements, add the missing ones), then delete the `_prefilled` key.
+"""
+_GENERIC = re.compile(r"text|txt|content|state|items?|g\d+|[a-z]")
+_HEADER = re.compile(r"\b(menu|header|nav|navbar|navigation|topbar)\b")
+_NAV = re.compile(r"\b(menu|nav|navbar|tabs?)\b")
+_BUTTON = re.compile(r"\b(btn|button|nut)\b")
+_CLOSE = re.compile(r"\b(remove|close|x)\b")
+ALERT_WORDS = (("success", ("thanh cong", "success", "chuc mung", "nhan duoc", "hoan thanh")),
+               ("error", ("loi", "error", "that bai", "fail", "khong du", "khong the", "het luot")),
+               ("confirm", ("xac nhan", "confirm", "ban co chac", "dong y")))
+
+
+def _words(s: str) -> str:
+    """'Thể lệ' -> 'the le'; '' for names without latin letters or digits (CJK), so they never match each other."""
+    slug = P.slugify(s)
+    return "" if slug == "layer" and "layer" not in s.lower() else slug.replace("_", " ")
+
+
+def _name(s: str) -> str | None:
+    """Meaningful slug of a layer/unit name ('4 match' -> 'match'); None for Photoshop defaults ('Group 9', '1',
+    'copy 2', 'text')."""
+    s = plan.clean_name(re.sub(r"^[\d\s._-]+", "", s))
+    return None if s is None or _GENERIC.fullmatch(s) else s
+
+
+def _pascal(slug: str) -> str:
+    return "".join(p[:1].upper() + p[1:] for p in slug.split("_") if p)
+
+
+def _camel(slug: str) -> str:
+    p = _pascal(re.sub(r"^[\d_]+", "", slug))
+    return p[:1].lower() + p[1:]
+
+
+def _walk(nodes: list[dict], anc: tuple = ()):
+    for n in nodes:
+        yield n, anc
+        if n["type"] == "group":
+            yield from _walk(n["children"], anc + (n,))
+
+
+def _close(a: float, b: float, tol: float = 0.15) -> bool:
+    return abs(a - b) <= tol * max(abs(a), abs(b), 1)
+
+
+def _same(a: dict, b: dict) -> bool:
+    return a["name"] == b["name"] and all(abs(p - q) <= 8 for p, q in zip(a["box"], b["box"]))
+
+
+def _header_groups(tree: list[dict], w: int, h: int) -> list[dict]:
+    """Outermost groups along the top edge spanning most of the width: where a persistent site header lives."""
+    found = []
+    for n, anc in _walk(tree):
+        b = n.get("box")
+        if (n["type"] == "group" and n.get("id") and not any(a in found for a in anc)
+                and b[1] < 0.1 * h and b[3] <= 0.2 * h and b[2] >= 0.6 * w):
+            found.append(n)
+    return found
+
+
+def _regular(items: list[dict]) -> list[dict] | None:
+    """Items on an evenly spaced row, column or full grid, sized alike along the stacking axis (groups: rows whose
+    progress bars differ in width still match) or in both dimensions (images). A copy of another size (the
+    highlighted variant) is left out. Returns them in reading order."""
+    ax = max((0, 1), key=lambda a: max(k["box"][a] for k in items) - min(k["box"][a] for k in items))
+    dims = (ax,) if items[0]["type"] == "group" else (0, 1)
+    med = {a: sorted(k["box"][2 + a] for k in items)[len(items) // 2] for a in dims}
+    keep = [k for k in items if all(_close(k["box"][2 + a], med[a]) for a in dims)]
+    if len(keep) < 3:
+        return None
+    lines = []
+    for a in (0, 1):
+        size = sorted(k["box"][2 + a] for k in keep)[len(keep) // 2]
+        tol = max(8, 0.1 * size)
+        pos = []
+        for s in sorted(k["box"][a] for k in keep):
+            if not pos or s - pos[-1] > tol:
+                pos.append(s)
+        steps = [q - p for p, q in zip(pos, pos[1:])]
+        if steps and (max(steps) - min(steps) > 0.15 * max(steps) or min(steps) < 0.3 * size):
+            return None
+        lines.append((pos, tol))
+    if len(lines[0][0]) * len(lines[1][0]) != len(keep):
+        return None
+    (_, _), (ys, ytol) = lines
+    return sorted(keep, key=lambda k: (sum(p <= k["box"][1] + ytol for p in ys), k["box"][0]))
+
+
+def _shape(n: dict) -> tuple:
+    """Type + sorted child types: copies of one item match even when one copy differs deeper (a 'VS' instead of
+    a score) or its layers were reordered."""
+    return n["type"], tuple(sorted(c["type"] for c in n.get("children", [])))
+
+
+def _lists(tree: list[dict], skip: list[dict]) -> list[tuple[dict | None, list[dict]]]:
+    """(container, items) for every set of >= 3 structurally identical, evenly spaced siblings. Header and
+    menu/tab groups are skipped (navigation, not data); items are not searched again (their copies would repeat)."""
+    found = []
+
+    def scan(container, kids):
+        by: dict[tuple, list[dict]] = {}
+        for k in kids:
+            if k["type"] in ("group", "image") and k.get("id") and k.get("box"):
+                by.setdefault(_shape(k), []).append(k)
+        inside = []
+        for items in by.values():
+            reg = _regular(items) if len(items) >= 3 else None
+            if reg:
+                found.append((container, reg))
+                inside += reg
+        for k in kids:
+            if k["type"] == "group" and k not in inside and k not in skip and not _NAV.search(_words(k["name"])):
+                scan(k, k["children"])
+    scan(None, tree)
+    return found
+
+
+def _dynamic(content: str) -> tuple[str, str | None] | None:
+    """(kind, label) when a text looks like data: counters, amounts, dates, times, percentages, fractions,
+    'Label: value', lorem-ipsum placeholders. Body copy (long texts) and columns of row numbers never count."""
+    c = content.strip()
+    if c.count("\n") >= 2:
+        return None
+    m = re.fullmatch(r"([^:\n\d]{2,30}):\s*(.*\d.*)", c)
+    if m and len(c) <= 40:
+        return "value", m.group(1)
+    for kind, rx, limit in (("percent", r"\d\s*%", 40), ("time", r"\b\d{1,2}:\d{2}\b", 40),
+                            ("date", r"\b\d{2}/\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b", 40),
+                            ("progress", r"\b\d+\s*/\s*\d+\b", 40), ("count", r"^[xX×]\s?\d+$", 20),
+                            ("placeholder", r"(?i)^lorem ipsum", 40), ("value", r"\d", 20)):
+        if len(c) <= limit and re.search(rx, c):
+            return kind, None
+    return None
+
+
+def _elements(u: dict, header: dict | None, ctx: str) -> dict:
+    els = {}
+    for n, anc in _walk(u["tree"]):
+        if n["type"] != "text" or not n.get("id"):
+            continue
+        c = n.get("content", "")
+        if header is not None and (n is header or header in anc):
+            if re.search(r"[A-Za-z]\d|\d[A-Za-z]", c):  # 'FC FCMVN1' next to the user icon
+                els[n["id"]] = {"field": "user.name", "note": f"guess: user name in the header ({c!r})"}
+            continue
+        d = _dynamic(c)
+        if d is None:
+            continue
+        kind, label = d
+        if label is not None:
+            field = _camel(P.slugify(label))
+        else:
+            near = next((s for s in (_name(a["name"]) for a in reversed(anc)) if s), None)
+            field = f"{_camel(near or ctx)}.{kind}"
+        els[n["id"]] = {"field": field, "note": f"guess: {kind} in {c[:40]!r}"}
+    return els
+
+
+def _dim(out: Path, n: dict) -> bool:
+    """A flat-colour full-stage layer (any opacity): a popup's dim overlay, not a page backdrop. Sparse art on
+    transparency is not flat (its transparent pixels differ from the art)."""
+    f = out / n["file"] if n.get("file") else None
+    if f is None or not f.is_file():
+        return False
+    return max(ImageStat.Stat(Image.open(f).convert("RGBA").resize((64, 36))).stddev) < 8
+
+
+def _state_role(out: Path, u: dict, has_menu: bool, has_list: bool) -> tuple[str, str | None, str]:
+    """(role, alert_type, why) of a hidden-group unit. A centred panel smaller than the stage holding everything else
+    (over nothing or a dim layer) is a popup: an alert when it holds a few elements, few short texts and <= 2
+    buttons, else a modal. A unit with its own site menu or a picture backdrop, or whose content is not one centred
+    panel, is a tab (a state of the page)."""
+    w, h = u["size"]
+    top = [n for n in u["tree"] if n.get("box")]
+    full = [n for n in top if n["box"][2] >= 0.9 * w and n["box"][3] >= 0.9 * h]
+    rest = [n for n in top if n not in full]
+    if has_menu:
+        return "tab", None, "has a site menu like the screen's"
+    if not rest:
+        return "tab", None, ("full-stage art only: a backdrop variant" if all(n["type"] != "group" for n in full)
+                             else "content spans the whole stage: an in-page state")
+    if any(n["type"] in ("image", "background") and not _dim(out, n) for n in full):
+        return "tab", None, "own full-stage backdrop"
+    bx, by, bw, bh = max(rest, key=lambda n: n["box"][2] * n["box"][3])["box"]
+    mx, my = 0.05 * w, 0.05 * h  # a close button may stick out of the panel's corner
+    if not (bw <= 0.9 * w and bh <= 0.9 * h and abs(bx + bw / 2 - w / 2) <= 0.05 * w and all(
+            n["box"][0] >= bx - mx and n["box"][1] >= by - my and n["box"][0] + n["box"][2] <= bx + bw + mx
+            and n["box"][1] + n["box"][3] <= by + bh + my for n in rest)):
+        return "tab", None, "content is not one centred panel: an in-page state"
+    nodes = [n for n, _ in _walk(u["tree"])]
+    texts = [n for n in nodes if n["type"] == "text"]
+    leaves = sum(n["type"] != "group" for n in nodes) - len(full)
+    names = [p for n in nodes for p in n.get("name", "").split(",")]
+    buttons = sum(1 for p in names if _BUTTON.search(_words(p)) and not _CLOSE.search(_words(p)))
+    what = (f"centred panel{' over a dim layer' if full else ''}, {leaves} element(s), {len(texts)} text(s), "
+            f"{buttons} button(s)")
+    if (leaves <= 6 and len(texts) <= 3 and sum(len(t.get("content", "")) for t in texts) <= 150 and buttons <= 2
+            and not has_list):
+        words = f" {' '.join(_words(s) for s in [u['unit'], *names, *(t.get('content', '') for t in texts)])} "
+        kind = next((k for k, kws in ALERT_WORDS if any(f" {kw} " in words for kw in kws)), None)
+        return "alert", kind or "success", f"small {what}" + ("" if kind else "; no alert keyword: success by default")
+    return "modal", None, what
+
+
+def _font(n: dict) -> float:
+    m = re.match(r"[\d.]+", n.get("css", {}).get("font-size", ""))
+    return float(m.group()) if m else n["box"][3]
+
+
+def _trigger(u: dict, chain: list[dict], cands: dict[str, list[dict]]) -> str | None:
+    """The element of an ancestor unit that opens this one: anything labelled like the unit's name, else a baked
+    button image or a header/menu text labelled like its title (biggest short text outside its own header), e.g.
+    popup 'Thể lệ' <- image 'THỂ LỆ' of the screen. Plain texts are not matched by title (shared labels like
+    'Nhận quà' appear on both sides)."""
+    titles = [n for n, anc in _walk(u["tree"]) if n["type"] == "text" and not any(a in cands[u["unit"]] for a in anc)
+              and len(n.get("content", "")) <= 30 and not re.search(r"\d", n["content"])]
+    title = _words(max(titles, key=_font)["content"]) if titles else ""
+    name = _words(u["unit"].split("__")[-1])
+    for label, by_name in ((name, True), (title, False)):
+        for p in chain if label else ():
+            for n, anc in _walk(p["tree"]):
+                text = n.get("content") if n["type"] == "text" else n.get("name") if n["type"] == "image" else None
+                if (text and n.get("id") and _words(text) == label
+                        and (by_name or n["type"] == "image" or any(a in cands[p["unit"]] for a in anc))):
+                    return f"click '{text}' (`{n['id']}` in {p['unit']})"
+    return None
+
+
+def prefill(out: Path) -> dict:
+    """Deterministic first guess of mapping.json from the units' layer trees: the agent corrects it instead of
+    writing it from scratch (fewer tokens, no id typos). Every unit/element/list carries a "note" with the reason."""
+    units = load_units(out)
+    by = {u["unit"]: u for u in units}
+    parent = {c: u["unit"] for u in units for c in u.get("state_units", [])}
+    cands = {u["unit"]: _header_groups(u["tree"], *u["size"]) for u in units}
+    screens = [u["unit"] for u in units if u["kind"] == "screen"]
+
+    def menu(name: str, among: list[str]) -> dict | None:
+        """Header group: named menu/header/nav, or the same name+box as a top group of another unit in `among`."""
+        return next((g for g in cands[name] if _HEADER.search(_words(g["name"]))
+                     or any(_same(g, o) for other in among if other != name for o in cands[other])), None)
+
+    data: dict = {"_prefilled": PREFILLED, "units": {}, "elements": {}, "lists": {}, "split": [], "animations": {},
+                  "header": {}, "background": "cover", "questions": []}
+    used: set[str] = set()
+    for u in units:
+        name = u["unit"]
+        found = _lists(u["tree"], cands[name])
+        chain, p = [], parent.get(name)
+        while p in by and by[p] not in chain:
+            chain.append(by[p])
+            p = parent.get(p)
+        head = menu(name, screens)
+        if u["kind"] == "screen":
+            first = name == screens[0]
+            role, atype, why = ("screen", None, "the main screen") if first else ("page", None, "another artboard")
+        else:
+            role, atype, why = _state_role(out, u, head is not None, bool(found))
+        suffix = name.split("__")[-1] if "__" in name else re.sub(r"_?\d+x\d+", "", name)
+        comp = _pascal(P.slugify(suffix)) or "Screen"
+        comp = f"Screen{comp}" if comp[0].isdigit() else comp
+        comp = f"Modal{comp}" if role == "modal" and not comp.startswith("Modal") else comp
+        comp = next(c for c in (comp if i == 1 else f"{comp}{i}" for i in range(1, 99)) if c not in used)
+        used.add(comp)
+        entry = {"component": comp, "role": role}
+        if atype:
+            entry["alert_type"] = atype
+        if role in ("screen", "page"):
+            entry["route"] = "/" if role == "screen" else "/" + P.slugify(suffix).replace("_", "-")
+        trig = _trigger(u, chain, cands) if chain else None
+        if trig:
+            entry["trigger"] = trig
+        entry["note"] = f"guess: {why}"
+        data["units"][name] = entry
+        page = role in ("screen", "page", "tab")
+        if page and head is None:
+            head = menu(name, [n for n in by if n != name])
+        if page and head is not None:
+            data["header"][name] = head["id"]
+        els = _elements(u, head if page else None, P.slugify(suffix) if "__" in name else "event")
+        if els:
+            data["elements"][name] = els
+        if found:
+            lists, anims = [], {}
+            for container, items in found:
+                field = (_name(container["name"]) if container else None) or _name(items[0].get("name", "")) or "items"
+                lists.append({"field": _camel(field), "elements": [k["id"] for k in items],
+                              "note": f"guess: {len(items)} identical, evenly spaced "
+                                      f"{items[0]['type']}s in {container['id'] if container else 'the unit root'}"})
+                for i, k in enumerate(items):
+                    anims[k["id"]] = {"preset": "fade-up", "trigger": "enter", "delay": round(0.06 * i, 2),
+                                      "note": "default: repeated list items enter with a 0.06 s stagger"}
+            data["lists"][name] = lists
+            data["animations"][name] = anims
+    return data
+
+
+def task_text(out: Path, req_path: Path, answer_hint: str, prefilled: bool = False) -> str:
     units = load_units(out)
     idx = _spec_index(out)
     return TASK.format(mapping_path=out / "mapping.json", req_path=req_path,
                        requirement=req_path.read_text(encoding="utf-8").strip(),
                        units="\n\n".join(_unit_brief(out, u, idx) for u in units), answer_hint=answer_hint,
                        presets=", ".join(f"{k} ({v[0]})" for k, v in motion.PRESETS.items()),
-                       defaults=motion.DEFAULTS)
+                       defaults=motion.DEFAULTS,
+                       prefilled=PREFILLED_TASK.format(mapping_path=out / "mapping.json") if prefilled else "")
 
 
 def validate(out: Path, data: dict) -> list[str]:
@@ -231,14 +547,24 @@ def validate(out: Path, data: dict) -> list[str]:
     for x in data.get("split", []):
         if not (isinstance(x, int) or (isinstance(x, dict) and isinstance(x.get("id"), int))):
             probs.append(f"split entry {x!r}: expected a layer id or {{\"id\": <int>, \"name\": \"...\"}}")
+    if data.get("background", "cover") not in ("cover", "fit"):
+        probs.append(f"background {data['background']!r} (cover|fit)")
     return probs
 
 
 def run(out: Path, req_path: Path, model: str | None, max_tokens: int, log=print) -> dict | None:
     if model is None:
+        mp = out / "mapping.json"
+        if not mp.exists():
+            data = prefill(out)
+            mp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            log(f"map: prefilled {mp} with guesses: {len(data['units'])} unit(s), {len(data['header'])} header(s), "
+                f"{sum(len(v) for v in data['lists'].values())} list(s), "
+                f"{sum(len(v) for v in data['elements'].values())} dynamic text(s)")
         task = out / "MAPPING_TASK.md"
-        task.write_text(task_text(out, req_path, f"\nWhen written, run: `psd2ui map {out} --check`\n"), encoding="utf-8")
-        log(f"map: agent task -> {task}  (write {out / 'mapping.json'}, then `psd2ui map {out} --check`)")
+        task.write_text(task_text(out, req_path, f"\nWhen written, run: `psd2ui map {out} --check`\n",
+                                  prefilled="_prefilled" in load(out)), encoding="utf-8")
+        log(f"map: agent task -> {task}  (correct/complete {mp}, then `psd2ui map {out} --check`)")
         return None
     units = load_units(out)
     images = [Image.open(u["reference"]) for u in units[:8]]
@@ -272,4 +598,7 @@ def check(out: Path, log=print) -> dict:
         log(f"  ? {q}")
     if data.get("split"):
         log("map: split layers set -> re-run `psd2ui assets` so they become separate images")
+    if "_prefilled" in data:
+        log("map: mapping.json is still the unreviewed prefilled guess: correct it with the requirement, "
+            "then delete `_prefilled`")
     return data
