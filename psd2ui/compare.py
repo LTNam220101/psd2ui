@@ -49,6 +49,25 @@ TEXTS_JS = """(sel) => {
   return out;
 }"""
 
+IMAGES_JS = """(sel) => {
+  const root = (sel && document.querySelector(sel)) || document.body;
+  const o = root.getBoundingClientRect();
+  const out = [];
+  const base = (u) => decodeURIComponent(u.split(/[?#]/)[0].split('/').pop());
+  for (const el of [root, ...root.querySelectorAll('*')]) {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const files = [];
+    if (el.tagName === 'IMG' && el.currentSrc) files.push(base(el.currentSrc));
+    for (const m of cs.backgroundImage.matchAll(/url\\(["']?([^"')]+)["']?\\)/g)) files.push(base(m[1]));
+    if (!files.length) continue;
+    const b = el.getBoundingClientRect();
+    const cls = typeof el.className === 'string' ? el.className.split(/\\s+/)[0] : '';
+    for (const f of files) out.push({ file: f, cls, x: b.left - o.left, y: b.top - o.top, w: b.width, h: b.height });
+  }
+  return out;
+}"""
+
 
 def key(s: str) -> str:
     return "".join(unicodedata.normalize("NFC", s).split()).upper()
@@ -107,7 +126,12 @@ def targets_from_manifest(manifest: dict, font_table: dict | None = None) -> tup
     def walk(nodes):
         for n in nodes:
             if n.get("box") and n["type"] != "background":
-                regions.append({"id": n.get("id") or f"#{n['psd']}", "name": n.get("name", n["type"]), "box": n["box"]})
+                r = {"id": n.get("id") or f"#{n['psd']}", "name": n.get("name", n["type"]), "box": n["box"]}
+                if n["type"] == "text":
+                    r["psd"] = n["psd"]  # lets reports drop texts whose ink box already checks out
+                if n["type"] in ("image", "svg") and n.get("file") and not n.get("error"):
+                    r["file"] = Path(n["file"]).name  # checked against the DOM element that shows this file
+                regions.append(r)
             if n["type"] == "text":
                 c = n["css"]
                 t = {"psd": n["psd"], "content": n["content"], "box": n["box"],
@@ -192,6 +216,7 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
         anim = "disabled" if freeze else "allow"
         png = page.locator(sel).first.screenshot(animations=anim) if sel else page.screenshot(animations=anim)
         texts = page.evaluate(TEXTS_JS, sel)
+        images = page.evaluate(IMAGES_JS, sel)
         broken = page.evaluate("() => [...document.images].filter(i => i.src && i.complete && !i.naturalWidth).map(i => i.src)")
         broken += page.evaluate("""() => performance.getEntriesByType('resource')
             .filter(e => e.initiatorType === 'css' && e.responseStatus >= 400).map(e => e.name)""")
@@ -204,7 +229,7 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
         notes.append("fonts failed to load: " + ", ".join(sorted(set(failed_fonts))))
     if sel:
         notes.append(f"captured element {sel}")
-    return shot, texts, notes, anims
+    return shot, texts, images, notes, anims
 
 
 def record_motion(url: str, size: tuple[int, int], dest: Path, seconds: float = 4.0, fps: int = 8) -> Path:
@@ -240,23 +265,64 @@ def record_motion(url: str, size: tuple[int, int], dest: Path, seconds: float = 
     return dest
 
 
+def _nearest(targets: list[dict], cands_of, dist) -> dict[int, dict]:
+    """One-to-one target index -> DOM entry, closest pairs first: repeated content ('500.000' in five rows, the
+    same icon in a list) is paired with the copy at its own place instead of the first copy in the page."""
+    pairs = sorted((dist(t, d), i, j) for i, t in enumerate(targets) for j, d in enumerate(cands_of(t)))
+    got, used = {}, set()
+    for _, i, j in pairs:
+        d = cands_of(targets[i])[j]
+        if i not in got and id(d) not in used:
+            got[i] = d
+            used.add(id(d))
+    return got
+
+
+def _centre_dist(box, d) -> float:
+    """Centre distance plus size difference: a wrapper centred on its label (a bar around '500.000') must lose
+    against the label itself."""
+    x, y, w, h = box
+    return (abs(d["x"] + d["w"] / 2 - (x + w / 2)) + abs(d["y"] + d["h"] / 2 - (y + h / 2))
+            + 0.5 * (abs(d["w"] - w) + abs(d["h"] - h)))
+
+
 def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict]:
+    by_psd = {d["psd"]: d for d in sorted(dom, key=lambda c: c["depth"]) if d.get("psd")}  # deepest wins
+    partial: set[int] = set()
+    cache: dict[int, list[dict]] = {}
+
+    def cands_of(t):
+        i = id(t)
+        if i not in cache:
+            k = key(t["content"])
+            if str(t["psd"]) in by_psd:
+                c = [by_psd[str(t["psd"])]]
+            else:
+                c = [d for d in dom if key(d["text"]) == k]
+                if not c and k:
+                    c = [d for d in dom if k in key(d["text"])]
+                    if c:
+                        partial.add(i)
+                if c:  # an element and its wrappers report the same text: keep the innermost ones
+                    deepest = {}
+                    for d in c:
+                        r = (round(d["x"]), round(d["y"]), round(d["w"]), round(d["h"]))
+                        if r not in deepest or d["depth"] > deepest[r]["depth"]:
+                            deepest[r] = d
+                    c = list(deepest.values())
+            cache[i] = c
+        return cache[i]
+
+    match = _nearest(targets, cands_of, lambda t, d: _centre_dist(t["box"], d) - 1e6 * (d.get("psd") == str(t["psd"])))
     rows = []
-    for t in targets:
-        k = key(t["content"])
-        cands = [d for d in dom if d.get("psd") == str(t["psd"])]
-        partial = False
-        if not cands:
-            cands = [d for d in dom if key(d["text"]) == k]
-        if not cands and k:
-            cands = [d for d in dom if k in key(d["text"])]
-            partial = bool(cands)
+    for ti, t in enumerate(targets):
         row = {"psd": t["psd"], "text": t["content"].replace("\n", "⏎")[:40], "issues": []}
-        if not cands:
+        d = match.get(ti)
+        if d is None:
             row["issues"].append("NOT FOUND in page")
             rows.append(row)
             continue
-        d = max(cands, key=lambda c: (c["depth"], -c["w"] * c["h"]))
+        partial_hit = id(t) in partial
         size = t["size"]
         row["size"] = f"{d['fontSize']:.1f} / {size:.1f}"
         if all(abs(d["fontSize"] - s) > max(1.0, s * 0.03) for s in t.get("sizes") or [size]):
@@ -295,8 +361,33 @@ def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict
         tol_x = max(tol, w * 0.01) if m else tol  # kerning is not modelled: ~1% of a long line
         if abs(dx) > tol_x or abs(dy) > tol:
             row["issues"].append(f"offset dx={dx:+.0f} dy={dy:+.0f}px ({how})")
-        if partial:
+        if partial_hit:
             row["issues"].append("matched inside a longer text")
+        rows.append(row)
+    return rows
+
+
+def image_check(regions: list[dict], dom: list[dict], tol_px: float = 2.0) -> list[dict]:
+    """Every PSD image must be shown by an element whose box is the PSD box (within tol_px). Only rows with an
+    issue are returned, plus the counts in the report."""
+    targets = [r for r in regions if r.get("file")]
+    by_file: dict[str, list[dict]] = {}
+    for d in dom:
+        by_file.setdefault(d["file"], []).append(d)
+    match = _nearest(targets, lambda t: by_file.get(t["file"], []), lambda t, d: _centre_dist(t["box"], d))
+    rows = []
+    for i, t in enumerate(targets):
+        row = {"id": t["id"], "file": t["file"], "box": t["box"], "issues": []}
+        d = match.get(i)
+        if d is None:
+            row["issues"].append("NOT FOUND in page (no element shows this file)")
+        else:
+            row["cls"] = d["cls"]
+            got = [round(d["x"], 1), round(d["y"], 1), round(d["w"], 1), round(d["h"], 1)]
+            row["page"] = got
+            delta = [g - b for g, b in zip(got, t["box"])]
+            if any(abs(v) > tol_px for v in delta):
+                row["issues"].append("box off by x{:+.0f} y{:+.0f} w{:+.0f} h{:+.0f}px".format(*delta))
         rows.append(row)
     return rows
 
@@ -310,11 +401,12 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
         f.unlink()
     notes: list[str] = []
     dom: list[dict] = []
+    dom_images: list[dict] = []
     anims: list[dict] = []
     if shot_path:
         shot = Image.open(shot_path).convert("RGB")
     else:
-        shot, dom, notes, anims = capture(url, ref.size, selector, clicks, wait, freeze)
+        shot, dom, dom_images, notes, anims = capture(url, ref.size, selector, clicks, wait, freeze)
     if shot.size != ref.size:
         notes.append(f"page capture is {shot.size[0]}x{shot.size[1]}, reference {ref.size[0]}x{ref.size[1]}: "
                      "resized for diffing; check the stage size")
@@ -337,7 +429,7 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
         comp.paste(im.resize(half, Image.LANCZOS), (0, i * half[1]))
     comp.save(out / "compare.png")
 
-    regions, texts = [], []
+    regions, texts, images = [], [], []
     if targets:
         t_texts, t_regions = targets
         W, H = ref.size
@@ -361,6 +453,8 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
             tile.save(out / "regions" / f"{str(r['id']).lstrip('#')}.png")
         if dom:
             texts = text_check(t_texts, dom, tol)
+        if not shot_path:
+            images = image_check(t_regions, dom_images)
 
     bad = [t for t in texts if t["issues"]]
     lines = [f"# UI compare — {ref_path}", "",
@@ -376,6 +470,13 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
         lines += ["", "## Worst elements", "", "| id | name | box x,y,w,h | mismatch |", "|---|---|---|---|"]
         lines += [f"| {r['id']} | {r['name'][:40]} | {','.join(map(str, r['box']))} | {r['mismatch_pct']}% |"
                   for r in regions[:15]]
+    if images:
+        bad_i = [r for r in images if r["issues"]]
+        lines += ["", f"## Image check — {len(bad_i)} of {len(images)} images off (box within 2px)", ""]
+        if bad_i:
+            lines += ["| id | file | element | PSD box | page box | issue |", "|---|---|---|---|---|---|"]
+            lines += [f"| {r['id']} | {r['file']} | {r.get('cls', '-')} | {','.join(map(str, r['box']))} | "
+                      f"{','.join(map(str, r.get('page', []))) or '-'} | {'; '.join(r['issues'])} |" for r in bad_i]
     if texts:
         lines += ["", f"## Text check — {len(bad)} of {len(texts)} texts with issues", "",
                   "| psd | text | size page/PSD | dx | dy | issues |", "|---|---|---|---|---|---|"]
@@ -384,10 +485,11 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
                          f"{'; '.join(t['issues']) or 'ok'} |")
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     report = {"overall_mismatch_pct": round(overall, 2), "notes": notes, "regions": regions, "texts": texts,
-              "motion": anims}
+              "images": images, "motion": anims}
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     bad_motion = sum(1 for a in anims if a["problems"])
     log(f"verify: mismatch {overall:.2f}%" + (f", text issues {len(bad)}/{len(texts)}" if texts else "")
+        + (f", image issues {sum(1 for r in images if r['issues'])}/{len(images)}" if images else "")
         + (f", motion {len(anims)} animated / {bad_motion} broken" if anims else "")
         + f" -> {out / 'report.md'}")
     return report

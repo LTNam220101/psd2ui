@@ -139,10 +139,12 @@ Write the improved version to `layout/llm/round_1.md` and check it:
 $P2U layout design/<event> --project . --check --motion --unit <unit>
 ```
 
-Read `FIX.md`, `verify_r<n>/compare.png`, `regions/*.png` and the motion sheet `motion.png`; write the next round and
-`--check` again until every text is `ok`, no motion problem is listed and the remaining mismatch is anti-aliasing /
-missing fonts. Popup units (`modal` / `alert`) get no draft: write them from TASK.md, which prescribes the exact
-`<Modal>` / sweetalert DOM skeleton. `--no-motion` only if the user wants a static page.
+`FIX.md` is short: counts, only the problems (text: data-psd + dx/dy; image: id, file, class, PSD box → page box),
+then either **Clean** or the next step. To fix, copy `round_<n>.md` to `round_<n+1>.md` and edit only the listed rules
+in place (do not rewrite the file), then `--check` again until it says Clean. Look at `verify_r<n>/compare.png`,
+`regions/*.png` and the motion sheet `motion.png` when a problem is unclear. Popup units (`modal` / `alert`) get no
+draft: write them from TASK.md, which prescribes the exact `<Modal>` / sweetalert DOM skeleton. `--no-motion` only if
+the user wants a static page.
 
 ## Step 5 — React + install
 
@@ -186,14 +188,16 @@ npm run generate-css                      # or: bun run generate-css / node tool
 6. **Verify the running app** against the PSD, page by page, before moving to the next one:
 
 ```bash
-$P2U verify --ref design/<event>/<screen>/reference.png --url http://localhost:5173/<route> \
-    --spec design/<event>/spec.json [--click "<selector>"]
+$P2U verify --ref design/<event>/<unit>/reference.png --url http://localhost:5173/<route> \
+    --manifest design/<event>/<unit>/manifest.json --project . [--click "<selector>"]
 ```
 
-Popup/state units: open them with `--click` and compare against `design/<event>/<unit>/reference.png` with
-`--manifest design/<event>/<unit>/manifest.json --project .` (popup elements only). The reference is the popup on black
-while the app dims the page behind it: judge the popup area and the text table, not the overall percentage. Do not move
-on while the report lists text issues or a layer with unexplained mismatch (dynamic data and animation are explained).
+The report checks every text (ink box, size, colour, font) and every image (the element showing that file must
+have the PSD box within 2px); repeated texts/icons are paired with the copy at their own place. Popup/state units:
+open them with `--click` and compare against their own `reference.png` + `manifest.json` (popup elements only). The
+reference is the popup on black while the app dims the page behind it: judge the popup area and the text/image tables,
+not the overall percentage. Do not move on while the report lists text or image issues, or a layer with unexplained
+mismatch (dynamic data and animation are explained).
 
 ## Rules
 

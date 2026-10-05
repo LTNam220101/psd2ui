@@ -10,7 +10,7 @@ flowchart LR
   A --> MP
   MP -- split --> A
   MP --> L[layout<br/>elements + reference + requirement<br/>→ HTML/CSS flex/grid]
-  L --> V[verify<br/>Chrome screenshot · pixel diff · text check]
+  L --> V[verify<br/>Chrome screenshot · pixel diff · text + image box check]
   V -- FIX.md / diff --> L
   V --> R[react<br/>pages · Modal&lt;Name&gt;.tsx · show*() calls · API TODOs]
   R --> I[install<br/>public/images · src/pages · components/Modal · _modal.scss]
@@ -191,5 +191,8 @@ per PSD, no tokens. Popup units (`role` modal/alert) get no draft yet (they need
 - The composite saved inside a PSD can be stale; `extract` uses Photoshop's live render and says when they differ.
 - Blend-mode layers (screen, linear dodge…) exported over transparency cannot match; they are merged
   with what is under them when that is part of the same asset.
-- Verification pixel mismatch includes anti-aliasing on text edges; the text table (size, colour,
-  family, dx/dy vs the PSD ink box) is the precise signal.
+- Verification pixel mismatch includes anti-aliasing on text edges; the text table (size, colour, family, dx/dy vs
+  the PSD ink box) and the image table (with `--manifest`: the element showing each asset file vs its PSD box, 2px)
+  are the precise signals. Repeated texts/icons are paired one-to-one with the nearest copy of the same size.
+- In agent mode `FIX.md` lists only counts and problems and points at the round file to copy and edit in place
+  (≈1 KB instead of the whole layout pasted back, ≈20 KB on FIX 1308); a round with no problem is marked Clean.

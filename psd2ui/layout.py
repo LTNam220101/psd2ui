@@ -172,10 +172,18 @@ def write_preview(ldir: Path, html: str, css: str, bg_color: str) -> Path:
 def report_text(rep: dict, planned: int = 0) -> str:
     lines = [f"Overall pixel mismatch: {rep['overall_mismatch_pct']}%"]
     lines += [f"- {n}" for n in rep["notes"]]
-    worst = [r for r in rep["regions"] if r["mismatch_pct"] >= 5][:12]
+    ok_texts = {t["psd"] for t in rep["texts"] if not t["issues"]}
+    # a text whose ink box, size, colour and font check out only differs by anti-aliasing: not worth listing
+    worst = [r for r in rep["regions"]
+             if r["mismatch_pct"] >= 5 and not ("psd" in r and r["psd"] in ok_texts)][:12]
     if worst:
         lines.append("Worst elements (id, box, mismatch):")
         lines += [f"- {r['id']} {r['box']} {r['mismatch_pct']}%" for r in worst]
+    bad_i = [r for r in rep.get("images", []) if r["issues"]]
+    if bad_i:
+        lines.append("Image problems (element id, file, class, PSD box -> page box):")
+        lines += [f"- {r['id']} {r['file']} .{r.get('cls', '?')} {r['box']} -> {r.get('page', '-')}: {'; '.join(r['issues'])}"
+                  for r in bad_i]
     bad = [t for t in rep["texts"] if t["issues"]]
     if bad:
         lines.append("Text problems (data-psd, text, issues):")
@@ -193,6 +201,7 @@ def report_text(rep: dict, planned: int = 0) -> str:
 
 def score(rep: dict) -> float:
     return (rep["overall_mismatch_pct"] + 0.5 * sum(1 for t in rep["texts"] if t["issues"])
+            + 0.5 * sum(1 for r in rep.get("images", []) if r["issues"])
             + 0.5 * sum(1 for a in rep.get("motion", []) if a["problems"]))
 
 
@@ -291,17 +300,29 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
         if record:
             video = compare.record_motion(page.resolve().as_uri(), (w, h), ldir / f"verify_r{n}" / "motion.gif")
             log(f"[{unit}] motion recording -> {video}")
-        img = f"The image `{ldir / f'verify_r{n}' / 'compare.png'}` (element crops: `{ldir / f'verify_r{n}' / 'regions'}`)"
-        fix = REFINE.format(image_ref=img, report=report_text(rep, len(anims)), html=html, css=css)
-        fix += (f"\n---\nWrite the corrected answer to `{ldir / 'llm' / f'round_{n + 1}.md'}` and run `{check_cmd}` "
-                "again. Stop when every text is `ok`, no motion problem is listed and the remaining mismatch is only "
-                "anti-aliasing / missing fonts. Add `--motion` to the check to record the animation (motion.gif + "
-                "motion.png contact sheet).\n")
-        (ldir / "FIX.md").write_text(fix, encoding="utf-8")
+        vdir = ldir / f"verify_r{n}"
         bad = sum(1 for t in rep["texts"] if t["issues"])
+        bad_i = sum(1 for r in rep["images"] if r["issues"])
         bad_m = sum(1 for a in rep["motion"] if a["problems"])
-        log(f"[{unit}] round {n}: {bad} text issue(s), {len(rep['motion'])} animated / {bad_m} motion problem(s) "
-            f"-> next steps in {ldir / 'FIX.md'}")
+        clean = not (bad or bad_i or bad_m) and not (len(anims) > len(rep["motion"]))
+        cur, nxt = rounds[-1], ldir / "llm" / f"round_{n + 1}.md"
+        # the answer is a file the agent already has: point at it instead of pasting it (FIX.md stays small)
+        fix = [f"# {unit} — round {n} checked", "",
+               f"{len(rep['texts'])} texts ({bad} off), {len(rep['images'])} images ({bad_i} off), "
+               f"{len(rep['motion'])} animated ({bad_m} broken), pixel mismatch {rep['overall_mismatch_pct']}%.", "",
+               report_text(rep, len(anims)), "",
+               f"Look at `{vdir / 'compare.png'}` (PSD / page / diff) and `{vdir / 'regions'}` (PSD | page crops)."]
+        if clean:
+            fix += ["", "**Clean**: every text and image is in place. The remaining mismatch is anti-aliasing / effects. "
+                    f"Only write `{nxt.name}` for structure work still open in TASK.md (names, flex/grid, buttons); "
+                    "otherwise this unit is done."]
+        else:
+            fix += ["", f"Next: copy `{cur}` to `{nxt}`, fix only what is listed above (edit the rules in place, keep "
+                    f"everything else), then run `{check_cmd}`. Repeat until it says Clean."]
+        fix += ["", "Add `--motion` to the check to record the animation (motion.gif + motion.png contact sheet)."]
+        (ldir / "FIX.md").write_text("\n".join(fix) + "\n", encoding="utf-8")
+        log(f"[{unit}] round {n}: {bad} text / {bad_i} image issue(s), {len(rep['motion'])} animated / {bad_m} "
+            f"motion problem(s) -> {'clean' if clean else 'next steps in ' + str(ldir / 'FIX.md')}")
         return {"unit": unit, "round": n, "report": rep, "fonts_missing": sorted(missing)}
 
     if not model:

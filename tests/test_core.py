@@ -286,3 +286,37 @@ def test_shared_background_page_stage_is_transparent():
     _, scss = react.convert('<div class="stage"></div>', css, "Home", stage_background="transparent")
     stage = scss.split(".stage {", 1)[1].split("}", 1)[0]
     assert "background: transparent;" in stage and "url(" not in stage and "background-size" not in stage
+
+
+# ------------------------------------------------------------------ verify matching
+
+def _dom_text(text, x, y, w, h, depth=10):
+    return {"text": text, "psd": None, "x": x, "y": y, "w": w, "h": h, "depth": depth, "fontSize": 20.0,
+            "fontFamily": "Arial", "fontWeight": "400", "color": "rgb(0, 0, 0)", "fill": "rgb(0, 0, 0)"}
+
+
+def test_repeated_texts_pair_with_the_copy_at_their_own_place_not_its_wrapper():
+    from psd2ui import compare
+    targets = [{"psd": i, "content": "500.000", "box": [100, 100 + 100 * i, 80, 20], "size": 20.0, "color": None,
+                "family": "Arial", "align": "left"} for i in range(3)]
+    dom = []
+    for i in (2, 0, 1):  # page order differs from PSD order
+        y = 100 + 100 * i
+        dom.append(_dom_text("500.000", 60, y - 10, 160, 40, depth=9))   # bar wrapper centred on its label
+        dom.append(_dom_text("500.000", 100, y, 80, 20))
+    rows = compare.text_check(targets, dom, 4)
+    assert [r["issues"] for r in rows] == [[], [], []]
+    assert [r["dy"] for r in rows] == [0, 0, 0]
+
+
+def test_image_check_reports_moved_and_missing_images():
+    from psd2ui import compare
+    regions = [{"id": "a", "name": "a", "box": [10, 10, 50, 50], "file": "icon.png"},
+               {"id": "b", "name": "b", "box": [200, 10, 50, 50], "file": "icon.png"},
+               {"id": "c", "name": "c", "box": [0, 0, 10, 10], "file": "gone.png"},
+               {"id": "g", "name": "group", "box": [0, 0, 300, 100]}]
+    dom = [{"file": "icon.png", "cls": "x", "x": 206, "y": 10, "w": 50, "h": 50},
+           {"file": "icon.png", "cls": "x", "x": 10.5, "y": 10, "w": 50, "h": 50}]
+    rows = {r["id"]: r["issues"] for r in compare.image_check(regions, dom)}
+    assert rows["a"] == [] and rows["b"] == ["box off by x+6 y+0 w+0 h+0px"]
+    assert rows["c"][0].startswith("NOT FOUND") and "g" not in rows
