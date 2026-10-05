@@ -58,6 +58,11 @@ def node(layer, scr: psdlib.Screen, g_angle: float, overlay: str | None = None) 
             d["text"] = psdlib.text_info(layer, g_angle, overlay)
         except Exception as e:  # malformed engine data: keep the layer, flag it
             d["text_error"] = str(e)
+        tr = d.get("text", {}).get("transform")
+        fr = psdlib.text_frame(layer, tr["matrix"]) if tr else None
+        if fr:  # unrotated ink box + pivot, screen px: what the HTML text is laid out at before its CSS transform
+            tr["origin"] = [round(fr["origin"][0] - scr.x, 2), round(fr["origin"][1] - scr.y, 2)]
+            tr["box"] = [round(fr["box"][0] - scr.x, 2), round(fr["box"][1] - scr.y, 2), *fr["box"][2:]]
     if layer.kind in ("shape", "solidcolorfill"):
         try:
             soco = layer.tagged_blocks.get_data(Tag.SOLID_COLOR_SHEET_SETTING)
@@ -110,6 +115,10 @@ def fmt_line(d: dict, depth: int) -> list[str]:
             s += f" gradient={t['gradient']}"
         if t.get("runs"):
             s += f" ({len(t['runs'])} style runs)"
+        if t.get("warp"):
+            s += f" warp={t['warp']['style']} (baked into an image)"
+        if t.get("transform"):
+            s += f" rotate={t['transform']['rotation_deg']:g}° skew={t['transform']['skew_deg']:g}°"
         parts.append(s)
     for e in d.get("effects", []):
         if e["type"] == "ColorOverlay" and t:

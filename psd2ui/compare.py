@@ -36,15 +36,29 @@ TEXTS_JS = """(sel) => {
     if (cs.display === 'none' || cs.visibility === 'hidden' || +cs.opacity === 0) continue;
     const text = el.innerText;
     if (!text || !text.trim() || (text.length > 5000 && !el.hasAttribute('data-psd'))) continue;
+    // own rotate/skew (PSD text transform): measure the text unrotated, keep the translation, report matrix + pivot
+    let matrix = null, origin = null, prev = null;
+    const mm = el !== root && cs.transform.match(/^matrix\\(([^)]+)\\)$/);
+    if (mm) {
+      const v = mm[1].split(',').map(Number);
+      if (Math.abs(v[0] - 1) + Math.abs(v[1]) + Math.abs(v[2]) + Math.abs(v[3] - 1) > 1e-4) {
+        matrix = v.slice(0, 4);
+        prev = [el.style.getPropertyValue('transform'), el.style.getPropertyPriority('transform')];
+        el.style.setProperty('transform', `translate(${v[4]}px, ${v[5]}px)`, 'important');
+        const bb = el.getBoundingClientRect(), to = cs.transformOrigin.split(' ').map(parseFloat);
+        origin = [bb.left - o.left + to[0], bb.top - o.top + to[1]];
+      }
+    }
     const r = document.createRange(); r.selectNodeContents(el);
     const b = r.getBoundingClientRect();
+    if (prev) { if (prev[0]) el.style.setProperty('transform', prev[0], prev[1]); else el.style.removeProperty('transform'); }
     if (!b.width || !b.height) continue;
     const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     let n, se = el; while ((n = w.nextNode())) { if (n.textContent.trim()) { se = n.parentElement; break; } }
     const s = getComputedStyle(se);
     out.push({ text, psd: el.getAttribute('data-psd'), x: b.left - o.left, y: b.top - o.top, w: b.width, h: b.height,
       depth: depth(el), fontSize: parseFloat(s.fontSize), fontFamily: s.fontFamily, fontWeight: s.fontWeight,
-      color: s.color, fill: s.webkitTextFillColor, clip: s.webkitBackgroundClip || s.backgroundClip });
+      color: s.color, fill: s.webkitTextFillColor, clip: s.webkitBackgroundClip || s.backgroundClip, matrix, origin });
   }
   return out;
 }"""
@@ -66,6 +80,16 @@ IMAGES_JS = """(sel) => {
     for (const f of files) out.push({ file: f, cls, x: b.left - o.left, y: b.top - o.top, w: b.width, h: b.height });
   }
   return out;
+}"""
+
+ISOLATE_JS = """(sel) => {
+  const el = sel && document.querySelector(sel);
+  if (!el) return false;
+  let top = el;
+  while (top.parentElement && top.parentElement !== document.body) top = top.parentElement;
+  for (const c of document.body.children) if (c !== top) c.style.setProperty('visibility', 'hidden', 'important');
+  for (const e of [document.documentElement, document.body]) e.style.setProperty('background', '#000', 'important');
+  return true;
 }"""
 
 
@@ -107,10 +131,14 @@ def targets_from_spec(spec: dict, ref_path: Path) -> tuple[list[dict], list[dict
             if vis and "x" in n:
                 box = [n["x"], n["y"], n["w"], n["h"]]
                 t = n.get("text")
-                if t:
-                    texts.append({"psd": n["id"], "content": t["content"], "box": box, "size": t["main"]["size"],
+                if t and not t.get("warp"):  # warped text is cut as an image, never HTML
+                    tr = t.get("transform") or {}
+                    texts.append({"psd": n["id"], "content": t["content"], "box": tr.get("box", box),
+                                  "size": t["main"]["size"],
                                   "color": None if t.get("gradient") else t["effective_color"],
                                   "family": t["main"]["family"], "align": t["align"]})
+                    if "box" in tr:  # rotated / skewed: checked in the text's own (unrotated) frame
+                        texts[-1].update(matrix=tr["matrix"], origin=tr["origin"])
                 if depth <= 2 and not n.get("adjustment"):
                     regions.append({"id": f"#{n['id']}", "name": n["name"], "box": box})
             walk(n.get("children", []), depth + 1, vis)
@@ -140,6 +168,9 @@ def targets_from_manifest(manifest: dict, font_table: dict | None = None) -> tup
                      "family": (fonts.lookup(font_table, n["font_postscript"])[0]["family"] if font_table
                                 else c.get("font-family", "")),
                      "align": c.get("text-align", "left")}
+                if n.get("transform"):  # rotated / skewed: checked in the text's own (unrotated) frame
+                    tr = n["transform"]
+                    t.update(box=tr["box"], matrix=tr["matrix"], origin=tr["origin"])
                 if font_table:  # lets the check compare ink with ink instead of line-box centre with ink centre
                     from . import draft
                     t["metrics"] = draft.ink_metrics(n, font_table, strut=False)
@@ -189,7 +220,10 @@ def _load(page, url: str) -> None:
     page.evaluate("document.fonts.ready.then(() => true)")
 
 
-def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait: int, freeze: bool):
+def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait: int, freeze: bool,
+            isolate: bool = False):
+    """isolate: hide everything but the captured element's top-level ancestor on a black page (popup references are
+    the popup alone on black; the app shows it over the page)."""
     from playwright.sync_api import sync_playwright
 
     from . import motion
@@ -213,6 +247,8 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
                 if page.query_selector(cand):
                     sel = cand
                     break
+        if isolate and sel and page.evaluate(ISOLATE_JS, sel):
+            notes.append("page behind the popup hidden (the reference is the popup alone on black)")
         anim = "disabled" if freeze else "allow"
         png = page.locator(sel).first.screenshot(animations=anim) if sel else page.screenshot(animations=anim)
         texts = page.evaluate(TEXTS_JS, sel)
@@ -248,7 +284,8 @@ def parse_viewports(spec: str) -> list[tuple[int, int]]:
     return out
 
 
-def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: int, freeze: bool) -> list[dict]:
+def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: int, freeze: bool,
+                      isolate: bool = False) -> list[dict]:
     """The page loaded fresh at each viewport (px2res switches vh/vw by media query): stage screenshot, the whole
     viewport (for the bands around the stage), DOM texts/images, the stage rect and the scroll size."""
     from playwright.sync_api import sync_playwright
@@ -268,6 +305,8 @@ def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: i
                 page.wait_for_timeout(100)
             sel = selector or next((c for c in ("#main-body", ".stage") if page.query_selector(c)), None)
             anim = "disabled" if freeze else "allow"
+            if isolate and sel:
+                page.evaluate(ISOLATE_JS, sel)
             rect = page.evaluate("(s) => { const r = (s && document.querySelector(s) || document.body)"
                                  ".getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }", sel)
             scroll = page.evaluate("() => { const e = document.scrollingElement || document.documentElement;"
@@ -291,6 +330,8 @@ def _scaled(entries: list[dict], s: float) -> list[dict]:
             e[k] = d[k] / s
         if "fontSize" in d:
             e["fontSize"] = d["fontSize"] / s
+        if d.get("origin"):
+            e["origin"] = [v / s for v in d["origin"]]
         out.append(e)
     return out
 
@@ -421,6 +462,10 @@ def _centre_dist(box, d) -> float:
             + 0.5 * (abs(d["w"] - w) + abs(d["h"] - h)))
 
 
+def _css_matrix(m) -> str:
+    return "matrix(" + ", ".join(f"{v:.3f}" for v in m) + ")"
+
+
 def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict]:
     by_psd = {d["psd"]: d for d in sorted(dom, key=lambda c: c["depth"]) if d.get("psd")}  # deepest wins
     partial: set[int] = set()
@@ -492,6 +537,20 @@ def text_check(targets: list[dict], dom: list[dict], tol_px: float) -> list[dict
                 dx = d["x"] - x
             dy = (d["y"] + d["h"] / 2) - (y + h / 2)
             how = f"{t['align']} edge / vertical centre, no font file"
+        want, got = t.get("matrix"), d.get("matrix")
+        if want and not got:
+            row["issues"].append(f"no CSS transform, PSD {_css_matrix(want)}")
+        elif want:
+            if max(abs(g - v) for g, v in zip(got, want)) > 0.01:
+                row["issues"].append(f"transform {_css_matrix(got)}, PSD {_css_matrix(want)}")
+            # measured unrotated; offset as drawn = L(q - u) + (I - L)(pivot_dom - pivot_psd)
+            a, b, c2, d2 = want
+            px, py = d["origin"][0] - t["origin"][0], d["origin"][1] - t["origin"][1]
+            dx, dy = (a * dx + c2 * dy + px - (a * px + c2 * py),
+                      b * dx + d2 * dy + py - (b * px + d2 * py))
+            how += "; rotated/skewed text: unrotated frame + transform pivot"
+        elif got and max(abs(g - i) for g, i in zip(got, (1, 0, 0, 1))) > 0.01:
+            row["issues"].append(f"unexpected CSS transform {_css_matrix(got)} (the PSD text is not rotated)")
         row["dx"], row["dy"] = round(dx, 1), round(dy, 1)
         tol = max(tol_px, size * 0.12) if not m else max(tol_px, size * 0.06)
         tol_x = max(tol, w * 0.01) if m else tol  # kerning is not modelled: ~1% of a long line
@@ -531,9 +590,9 @@ def image_check(regions: list[dict], dom: list[dict], tol_px: float = 2.0) -> li
 def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | None = None,
         targets: tuple[list[dict], list[dict]] | None = None, selector: str | None = None, clicks=(),
         wait: int = 800, freeze: bool = True, threshold: int = 40, tol: float = 4.0, viewports=(),
-        cover: bool = True, log=print) -> dict:
+        cover: bool = True, isolate: bool = False, log=print) -> dict:
     """viewports: extra screen sizes checked after the reference size (the app scales the stage with px2res);
-    cover: the event background must fill the screen around the stage."""
+    cover: the event background must fill the screen around the stage; isolate: see capture()."""
     ref = Image.open(ref_path).convert("RGB")
     (out / "regions").mkdir(parents=True, exist_ok=True)
     for f in (out / "regions").glob("*.png"):
@@ -545,7 +604,7 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
     if shot_path:
         shot = Image.open(shot_path).convert("RGB")
     else:
-        shot, dom, dom_images, notes, anims = capture(url, ref.size, selector, clicks, wait, freeze)
+        shot, dom, dom_images, notes, anims = capture(url, ref.size, selector, clicks, wait, freeze, isolate)
     if shot.size != ref.size:
         notes.append(f"page capture is {shot.size[0]}x{shot.size[1]}, reference {ref.size[0]}x{ref.size[1]}: "
                      "resized for diffing; check the stage size")
@@ -597,7 +656,7 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
 
     vps = []
     if viewports and url:
-        caps = capture_viewports(url, viewports, selector, clicks, wait, freeze)
+        caps = capture_viewports(url, viewports, selector, clicks, wait, freeze, isolate)
         vps = viewport_check(ref, texts, images, targets, caps, out, threshold=threshold, tol=tol, cover=cover)
 
     bad = [t for t in texts if t["issues"]]
@@ -651,3 +710,243 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
         + (f", motion {len(anims)} animated / {bad_motion} broken" if anims else "")
         + f" -> {out / 'report.md'}")
     return report
+
+
+# ---------- unit plan: `verify DIR --unit U` derives every input from mapping.json and the unit manifests
+
+# Captured element of a popup: the full-screen layer <Modal> (react-modal) / sweetalert2 put the frame
+# (.ReactModal__Content / .swal2-popup) in. At 1920x1080 it is the stage, like `.stage` in the layout preview, so the
+# full-stage reference and the PSD boxes line up; the frame alone would be smaller than the reference.
+POPUP_ROOT = {"modal": ".ReactModal__Overlay", "alert": ".swal2-container"}
+PAGE_ROOT = ["#main-body", ".stage"]
+
+RESOLVE_JS = """(t) => {
+  const frame = t.frame.map(s => document.querySelector(s)).find(Boolean) || document.body;
+  const f = frame.getBoundingClientRect();
+  const s = t.stage && f.width ? f.width / t.stage[0] : 1;
+  const shown = (el) => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && +cs.opacity !== 0; };
+  const base = (u) => decodeURIComponent(u.split(/[?#]/)[0].split('/').pop());
+  const norm = (x) => (x || '').normalize('NFC').replace(/\\s+/g, '').toUpperCase();
+  const files = (el) => { const out = []; if (el.tagName === 'IMG' && el.currentSrc) out.push(base(el.currentSrc));
+    for (const m of getComputedStyle(el).backgroundImage.matchAll(/url\\(["']?([^"')]+)["']?\\)/g)) out.push(base(m[1]));
+    return out; };
+  // layout class as a CSS-module name: vite `_the-le_x1y2z`, webpack `Header_the-le__x1y2z`, `[name]__the-le___x1y2z`
+  const scoped = (c, k) => c === k || c.startsWith('_' + k + '_') || c.includes('_' + k + '__');
+  const label = (el) => [el.innerText, el.getAttribute('alt'), el.getAttribute('aria-label'), el.getAttribute('title')];
+  const ways = [
+    ['image', (el) => t.files.length && files(el).some(x => t.files.includes(x))],
+    ['class', (el) => t.cls.length && [...el.classList].some(c => t.cls.some(k => scoped(c, k)))],
+    ['text', (el) => t.text && label(el).some(x => norm(x) === norm(t.text))],
+  ];
+  const dist = (el) => { if (!t.box) return 0; const r = el.getBoundingClientRect(); const [x, y, w, h] = t.box;
+    return Math.hypot((r.left - f.left + r.width / 2) / s - (x + w / 2), (r.top - f.top + r.height / 2) / s - (y + h / 2)); };
+  const one = (q) => document.querySelectorAll(q).length === 1;
+  const unique = (el) => {
+    if (el.id && one('#' + CSS.escape(el.id))) return '#' + CSS.escape(el.id);
+    for (const c of el.classList) if (one('.' + CSS.escape(c))) return '.' + CSS.escape(c);
+    const path = [];
+    for (let e = el; e && e !== document.body; e = e.parentElement) {
+      if (e.id && one('#' + CSS.escape(e.id))) return ['#' + CSS.escape(e.id), ...path].join(' > ');
+      path.unshift(e.tagName.toLowerCase() + ':nth-child(' + ([...e.parentElement.children].indexOf(e) + 1) + ')');
+    }
+    return ['body', ...path].join(' > ');
+  };
+  const els = [...document.body.querySelectorAll('*')].filter(shown);
+  for (const [how, ok] of ways) {
+    const hits = els.filter(ok);
+    const own = hits.filter(el => !hits.some(o => o !== el && el.contains(o)));  // the label, not its wrappers
+    if (!own.length) continue;
+    own.sort((a, b) => dist(a) - dist(b));
+    return { how, selector: unique(own[0]), count: own.length, dist: Math.round(dist(own[0])) };
+  }
+  return null;
+}"""
+
+
+def parse_trigger(trigger: str | None) -> dict:
+    """mapping.json trigger -> {"text", "id", "unit"} (each may be None):
+    "click 'THỂ LỆ' (`the_le` in fix_1308)" -> THỂ LỆ / the_le / fix_1308."""
+    s = trigger or ""
+    text = re.search(r"['\"‘“]([^'\"‘’“”]+)['\"’”]", s)
+    eid = re.search(r"`([^`]+)`(?:\s+in\s+`?([\w.-]+))?", s)
+    return {"text": text.group(1).strip() if text else None, "id": eid.group(1) if eid else None,
+            "unit": eid.group(2) if eid and eid.group(2) else None}
+
+
+def _node(tree: list[dict], eid: str) -> dict | None:
+    for n in tree:
+        if n.get("id") == eid:
+            return n
+        hit = _node(n.get("children", []), eid)
+        if hit:
+            return hit
+    return None
+
+
+def _descendants(n: dict):
+    yield n
+    for c in n.get("children", []):
+        yield from _descendants(c)
+
+
+def layout_classes(ldir: Path, node: dict) -> list[str]:
+    """Classes the unit's layout gave a design element: the rules showing its image, or the element carrying its
+    data-psd (text). In the app they are CSS-module names (`_the-le_x1y2z`)."""
+    out: list[str] = []
+    css, html = ldir / "layout.css", ldir / "layout.html"
+    if node.get("file") and css.exists():
+        name = Path(node["file"]).name
+        for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css.read_text(encoding="utf-8")):
+            if name in body:
+                out += [m.group(1) for s in sel.split(",") if (m := re.search(r"\.([\w-]+)[^\s.]*$", s.strip()))]
+    elif node.get("type") == "text" and html.exists():
+        tag = re.search(r'<[^>]*\bdata-psd="%s"[^>]*>' % node.get("psd"), html.read_text(encoding="utf-8"))
+        cls = re.search(r'\bclass="([^"]*)"', tag.group(0)) if tag else None
+        out += cls.group(1).split() if cls else []
+    return list(dict.fromkeys(out))
+
+
+def _frame(unit: str, chain: list[str], units: dict) -> list[str]:
+    """Where a unit's stage coordinates start in the app: its popup's full-screen layer, else the page stage."""
+    for u in chain[chain.index(unit):] if unit in chain else [unit]:
+        e = units.get(u, {})
+        if e.get("route"):
+            break
+        if e.get("role") in POPUP_ROOT:
+            return [POPUP_ROOT[e["role"]]]
+    return PAGE_ROOT
+
+
+def unit_plan(out: Path, unit: str, mp: dict, manifests: dict[str, dict]) -> dict:
+    """Inputs of `verify DIR --unit <unit>`: reference, manifest, report dir, route (its own, else the nearest
+    ancestor's: popups and states live on their screen's page), captured element (popups: POPUP_ROOT, page behind
+    hidden) and the triggers to click, top-down, for every unrouted unit between the page and this one.
+    `skip` says why it cannot be opened without --click; `route` None = no route anywhere in mapping.json."""
+    units = mp.get("units", {})
+    parent = {c: u for u, m in manifests.items() for c in m.get("state_units", [])}
+    chain = [unit]
+    while chain[-1] in parent and parent[chain[-1]] not in chain:
+        chain.append(parent[chain[-1]])
+    screen = manifests[unit].get("screen")
+    if screen in manifests and screen not in chain:
+        chain.append(screen)
+    plan = {"unit": unit, "ref": out / unit / "reference.png", "manifest": out / unit / "manifest.json",
+            "out": out / "verify" / unit, "route": None, "selector": None, "isolate": False, "clicks": [],
+            "opens": [], "skip": None}
+    for i, u in enumerate(chain):
+        e = units.get(u, {})
+        if e.get("route"):
+            plan["route"] = e["route"]
+            break
+        if manifests[u].get("kind") == "screen":
+            break
+        if e.get("role") in POPUP_ROOT and plan["selector"] is None:
+            plan["selector"], plan["isolate"] = POPUP_ROOT[e["role"]], True
+        if not e.get("trigger"):
+            plan["skip"] = plan["skip"] or (f"{u} is hidden until opened and has "
+                                            + ("no trigger in mapping.json" if u in units else "no mapping.json entry"))
+            continue
+        t = parse_trigger(e["trigger"])
+        where = next((w for w in ([t["unit"]] if t["unit"] in manifests else []) + chain[i + 1:]
+                      if t["id"] and _node(manifests[w]["tree"], t["id"])), None)
+        node = _node(manifests[where]["tree"], t["id"]) if where else None
+        target = {"text": t["text"] or (node or {}).get("content"), "files": [], "cls": [], "box": None,
+                  "stage": manifests[where]["size"] if where else None,
+                  "frame": _frame(where or (chain[i + 1] if i + 1 < len(chain) else u), chain, units)}
+        if node:
+            target["files"] = [Path(d["file"]).name for d in _descendants(node)
+                               if d.get("type") in ("image", "svg") and d.get("file")][:8]
+            target["cls"] = layout_classes(out / where / "layout", node)
+            target["box"] = node.get("box")
+        plan["opens"].insert(0, {"unit": u, "trigger": e["trigger"], "id": t["id"], "in": where, "target": target})
+    return plan
+
+
+def override(plan: dict, **given) -> dict:
+    """Explicit verify flags win over the derived values (None / [] = not given); --click replaces the derived
+    opening clicks, so a unit that cannot be opened is verified with it."""
+    p = {**plan, **{k: v for k, v in given.items() if v is not None and v != []}}
+    if given.get("clicks"):
+        p["opens"], p["skip"] = [], None
+    return p
+
+
+def page_url(base: str, route: str | None) -> str:
+    """--url is the app root (dev server + base path); the unit's route is appended."""
+    if not route:
+        return base
+    from urllib.parse import urlsplit, urlunsplit
+    u = urlsplit(base)
+    return urlunsplit((u.scheme, u.netloc, u.path.rstrip("/") + "/" + route.lstrip("/"), u.query, ""))
+
+
+def click_hint(step: dict) -> str:
+    """What to pass with --click when a trigger cannot be resolved."""
+    t = step["target"]
+    ex = [f"'[class*=\"{c}\"]'" for c in t["cls"][:2]] + ([f"'text={t['text']}'"] if t["text"] else [])
+    return ("--click '<CSS selector of the element that opens it>'" + (f" (e.g. --click {' / '.join(ex)})" if ex else ""))
+
+
+def resolve_opening(url: str, size: tuple[int, int], plan: dict, wait: int = 800) -> tuple[list[str], list[str], str | None]:
+    """Load the page and, for each trigger of the plan, find the element (the image it shows, its layout class, else
+    its visible text; the one closest to its PSD box when several match), click it, then check that the popup
+    appeared. Returns (click selectors, how each was found, problem or None)."""
+    from playwright.sync_api import sync_playwright
+
+    clicks, how = [], []
+    with sync_playwright() as p:
+        browser = _launch(p)
+        try:
+            page = browser.new_page(viewport={"width": size[0], "height": size[1]}, device_scale_factor=1)
+            _load(page, url)
+            for step in plan["opens"]:
+                t = step["target"]
+                hit = page.evaluate(RESOLVE_JS, t)
+                if not hit:
+                    what = ([f"shows {', '.join(t['files'])}"] if t["files"] else []) + \
+                           ([f"has class {', '.join(t['cls'])}"] if t["cls"] else []) + \
+                           ([f"has the text '{t['text']}'"] if t["text"] else [])
+                    return clicks, how, (f"cannot open {step['unit']}: no element on {url} "
+                                         f"{' or '.join(what) or 'matches'} (trigger \"{step['trigger']}\"); "
+                                         f"pass {click_hint(step)}")
+                try:
+                    page.click(hit["selector"], timeout=5000)
+                except Exception as e:
+                    return clicks, how, (f"cannot open {step['unit']}: clicking {hit['selector']} failed "
+                                         f"({str(e).splitlines()[0]}); pass {click_hint(step)}")
+                clicks.append(hit["selector"])
+                how.append(f"{step['unit']}: --click '{hit['selector']}' (by {hit['how']}"
+                           + (f", closest of {hit['count']}" if hit["count"] > 1 else "")
+                           + (f", {hit['dist']}px from the PSD box" if t["box"] else "") + ")")
+                page.wait_for_timeout(300)
+            if plan["selector"]:
+                try:
+                    page.wait_for_selector(plan["selector"], state="visible", timeout=max(wait, 3000))
+                except Exception:
+                    return clicks, how, (f"cannot open {plan['unit']}: {plan['selector']} did not appear after clicking "
+                                         f"{', '.join(clicks) or 'nothing'}: the trigger is not wired (store flag / show "
+                                         f"call) or opens something else; pass {click_hint(plan['opens'][-1])}"
+                                         if plan["opens"] else f"cannot open {plan['unit']}: {plan['selector']} not on the page")
+        finally:
+            browser.close()
+    return clicks, how, None
+
+
+def summary_row(unit: str, report: dict | None = None, skipped: str | None = None) -> dict:
+    if report is None:
+        return {"unit": unit, "mismatch": "-", "texts": "-", "images": "-", "viewports": "-",
+                "note": f"skipped: {skipped}"}
+    t, i, v = report["texts"], report["images"], report["viewports"]
+    return {"unit": unit, "mismatch": f"{report['overall_mismatch_pct']:.2f}%",
+            "texts": f"{sum(1 for x in t if x['issues'])}/{len(t)}" if t else "-",
+            "images": f"{sum(1 for x in i if x['issues'])}/{len(i)}" if i else "-",
+            "viewports": f"{sum(1 for x in v if x['issues'] or x['texts'] or x['images'])}/{len(v)}" if v else "-",
+            "note": report.get("report", "")}
+
+
+def summary_table(rows: list[dict]) -> str:
+    lines = ["| unit | mismatch | texts off | images off | viewport problems | report |", "|---|---|---|---|---|---|"]
+    lines += [f"| {r['unit']} | {r['mismatch']} | {r['texts']} | {r['images']} | {r['viewports']} | {r['note']} |"
+              for r in rows]
+    return "\n".join(lines) + "\n"

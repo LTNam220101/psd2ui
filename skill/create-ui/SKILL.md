@@ -27,6 +27,25 @@ Run the CLI from the project root:
 P2U="uv run --project $HOME/Desktop/DEF psd2ui"
 ```
 
+## Orchestration — keep the main agent small (time + cost)
+
+An event build is 1–2 h of agent work; most of the cost is the main conversation re-reading its own context on every
+turn (measured: a 600–700K-token main context cost ~$0.14 per turn and $17.5 of a $45 run in the verify loop alone).
+So the main agent **orchestrates and delegates**; workers start with a fresh, small context:
+
+- **Main agent reads only**: REQUIREMENT.md, reference images it needs for decisions, tool logs, and worker reports.
+  It never reads `spec.md`, `MAPPING_TASK.md`, manifests, `TASK.md`, `FIX.md`, verify reports or round files itself.
+- **Workers** (one per slice, in parallel; use the `ui-worker` agent when the harness has it — omp:
+  `~/.omp/agent/agents/ui-worker.md`, Sonnet — otherwise the default worker):
+  - Step 2: one mapping worker (corrects the prefilled `mapping.json`, runs `map --check`).
+  - Step 4: one layout worker per unit (or per group of small units).
+  - Step 6.4–6.6: one feature worker per page/feature, then one verify/fix worker per page or popup group.
+  - Give each worker the full slice: files it owns, the exact check command, the acceptance ("Clean" /
+    verify table with no unexplained issue), the project rules below. Workers report numbers, not prose.
+- **Batch re-cuts**: collect every `split` / `title_` change first, then run `assets` once; `install` then updates
+  the changed images itself. Never loop "split one layer → re-cut → check".
+- Long commands (assets, layout, verify all) run in the background; wait for their result instead of polling.
+
 ## Workflow
 
 ```dot
@@ -72,7 +91,8 @@ $P2U assets  <design.psd> --out design/<event> --prefix <event>_
 
 - Photoshop must be installed; the CLI drives it itself (no plugin/MCP) and never modifies the user's open document.
   If it reports that Photoshop is not responding, a dialog is open in Photoshop or another script is running.
-- Read `design/<event>/<screen>/spec.md` (layer tree, `#id`s, text styles) and look at `reference.png` + `sections/`.
+- The mapping worker (Step 2) reads `design/<event>/<screen>/spec.md` (layer tree, `#id`s, text styles); the main
+  agent only looks at `reference.png` (+ `sections/` crops when needed).
 - Each `design/<event>/<unit>/manifest.json` is one component: the screen, plus every large hidden group (popups, other
   tabs/pages) as its own unit with its own `reference.png`.
 - `--prefix` keeps generic names (`bg`, `user`, `art`) from clashing with existing `public/images`. Re-running
@@ -85,8 +105,10 @@ $P2U map design/<event>            # writes MAPPING_TASK.md + a prefilled mappin
 ```
 
 The first run prefills `design/<event>/mapping.json` with deterministic guesses, each with a `note` explaining it
-(component names, roles, header per page unit, lists, dynamic-looking texts, `"background": "cover"`). Read
-MAPPING_TASK.md, open every unit's reference image, then **correct and complete** that file with the requirement
+(component names, roles, header per page unit, lists, dynamic-looking texts, `"background": "cover"`). **Delegate this
+step to one mapping worker**: it reads MAPPING_TASK.md (the requirement is referenced by path, not pasted), opens
+every unit's reference image, then **corrects and completes** that file with the requirement **by editing it in
+place** (never rewrite the whole JSON)
 (rename components, fix roles, remove static texts flagged as dynamic, add `requirement_screen`, triggers, split,
 animations, questions) and delete the `_prefilled` key. It is never overwritten once it exists. Check the known weak
 spots of the guesses first: static texts containing numbers ("+10", "1 triệu trận") flagged as `elements`, every hidden
@@ -142,11 +164,13 @@ has 0 text issues and a few % pixel mismatch (anti-aliasing). Your job is the st
 - `<button>` / `<a>` for interactive things; the continuous ribbon as one horizontal strip, Story slides as a list;
 - keep measured positions (copy numbers from the draft, never re-estimate).
 
-Write the improved version to `layout/llm/round_1.md` and check it:
+**One layout worker per unit** (parallel) writes the improved version to `layout/llm/round_1.md` and checks it:
 
 ```bash
 $P2U layout design/<event> --project . --check --motion --unit <unit>
 ```
+
+Warped text is already cut as an image and rotated/skewed text carries its CSS `transform` from the draft: keep both.
 
 `FIX.md` is short: counts, only the problems (text: data-psd + dx/dy; image: id, file, class, PSD box → page box),
 then either **Clean** or the next step. To fix, copy `round_<n>.md` to `round_<n+1>.md` and edit only the listed rules
@@ -193,32 +217,39 @@ npm run generate-css                      # or: bun run generate-css / node tool
    (e.g. a spin field) stay at `z-index: 1`, below the header.
 3. **Routes**: add them in `src/App.tsx` under `MainLayout`; a replacing event is mounted at `/` and the obsolete event
    pages/routes are removed.
-4. **Pages one by one**: split into components under `src/components/feature/<Feature>/` (one component per file,
-   keeping the generated class names and SCSS); turn each `data-list` block into a hardcoded array + `.map()` and each
-   `field` TODO into a value from that array (keep the `// TODO: replace with API` markers). Build continuous ribbons as
-   one strip (`overflow-x: auto`, drag, wheel, arrows) and Story slideshows with progress bars + tap zones.
+4. **Pages, one feature worker each** (parallel): split into components under `src/components/feature/<Feature>/`
+   (one component per file, keeping the generated class names and SCSS); turn each `data-list` block into a hardcoded
+   array + `.map()` and each `field` TODO into a value from that array (keep the `// TODO: replace with API`
+   markers). Build continuous ribbons as one strip (`overflow-x: auto`, drag, wheel, arrows) and Story slideshows
+   with progress bars + tap zones. The main agent owns shared files (`App.tsx`, store, `Header.tsx`, `_modal.scss`
+   base rules) and wires them before dispatching.
 5. **Popups**: add each modal's `modal<Name>Status?: boolean` flag to `src/store/index.ts`, render `<Modal<Name> />` once
    where the existing modals (e.g. `ModalRules`) are rendered, open it from the mapping `trigger`. Paste each alert's
    `show…()` call where the action happens. Frame changes that belong to every popup (frame background, title bar,
    close button, buttons) move from the psd2ui block into the base `.ReactModal__Content` / `.swal2-popup` rules.
-6. **Verify the running app** against the PSD, page by page, before moving to the next one:
+6. **Verify the running app — one verify/fix worker per page or popup group** (parallel), each looping
+   verify → fix → verify until clean. Start the dev server once (main agent), then:
 
 ```bash
-$P2U verify --ref design/<event>/<unit>/reference.png --url http://localhost:5173/<route> \
-    --manifest design/<event>/<unit>/manifest.json --project . --viewports default [--click "<selector>"]
+$P2U verify design/<event> --unit all --url http://localhost:5173 --project . --viewports default  # summary table
+$P2U verify design/<event> --unit <unit> --url http://localhost:5173 --project . --viewports default
 ```
+
+`--unit` derives everything from mapping.json + the manifests: the unit's reference and manifest, its route (or its
+parent screen's), and for popups the overlay selector (`.ReactModal__Overlay` / `.swal2-container`, page behind
+hidden so it matches the popup-on-black reference) plus the clicks that open it, resolved from the mapping `trigger`
+(by the image it shows, its class, or its text). If a trigger cannot be resolved it prints the exact `--click` to
+add. `--unit all` writes `design/<event>/verify/summary.md` (unit, mismatch, texts off, images off, viewport
+problems); the main agent reads only that table and dispatches workers for the rows with problems.
 
 The report checks every text (ink box, size, colour, font) and every image (the element showing that file must
 have the PSD box within 2px); repeated texts/icons are paired with the copy at their own place. `--viewports default`
 repeats the checks at 1366×768, 2560×1080, 2340×1080 and 1024×768 in stage px: a row that is fine at 1920×1080 but
 off there is a value that does not scale (raw `px` instead of `px2res`); it also flags texts that wrap differently,
 page scrolling, a cut-off stage and flat bands around the stage (background not covering the screen; add
-`--background-fit` when the mapping says `fit`). Popup/state units: open them with `--click` and compare against
-their own `reference.png` + `manifest.json` (popup elements only). The reference is the popup on black while the app
-dims the page behind it: judge the popup area and the text/image tables, not the overall percentage. Do not move on
-while the report lists text, image or viewport issues, or a layer with unexplained mismatch (dynamic data and
-animation are explained). On tab/page units the header can differ from the PSD only by the active-tab state: that is
-explained once the route-driven active class matches the unit's design.
+`--background-fit` when the mapping says `fit`). Done = no text, image or viewport issue and no layer with
+unexplained mismatch (dynamic data and animation are explained). On tab/page units the header can differ from the
+PSD only by the active-tab state: that is explained once the route-driven active class matches the unit's design.
 
 ## Rules
 
@@ -260,3 +291,7 @@ explained once the route-driven active class matches the unit's design.
 | New event under a subroute like `/sinh-nhat` | Mount at `/` and remove the obsolete event code |
 | Implementing all pages before the header works | Header first, confirm render and tab switching, then pages |
 | `install --force` to get the new header into an existing project | It also overwrites pages and images: merge `react/layout/Header.tsx` into `src/layouts/Header.tsx` by hand |
+| Main agent running the verify/fix loop itself late in a long session | Dispatch one verify/fix worker per page/popup group; main reads only `verify/summary.md` |
+| Split one layer → re-cut → check → split the next | Collect all split/title changes, run `assets` once, `install` updates the images |
+| Copying re-cut images into `public/images` by hand | `install` updates the images it installed earlier and removes ones no longer cut (if unreferenced) |
+| Guessing `--selector` / `--click` / `--ref` for popups | `verify design/<event> --unit <unit>` derives them from mapping.json |

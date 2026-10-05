@@ -513,3 +513,225 @@ def test_prefill_header_by_repeated_name_and_box_and_no_overwrite(tmp_path):
     assert json.loads((tmp_path / "mapping.json").read_text())["header"] == {"a": "g1", "b": "g2"}
     assert "already exists, prefilled" in (tmp_path / "MAPPING_TASK.md").read_text()
     assert mapping.validate(tmp_path, {"background": "stretch"}) == ["background 'stretch' (cover|fit)"]
+
+
+# ------------------------------------------------------------------ install
+
+def test_install_updates_its_own_assets_and_never_the_projects(tmp_path):
+    from psd2ui import cli
+    out, proj = tmp_path / "design", tmp_path / "app"
+    (out / "assets").mkdir(parents=True)
+    img = proj / "public" / "images"
+    img.mkdir(parents=True)
+    (proj / "src").mkdir()
+    (img / "bg.png").write_bytes(b"project's own")
+    (out / "assets" / "bg.png").write_bytes(b"cut v1")
+    (out / "assets" / "icon.png").write_bytes(b"icon v1")
+    (out / "assets" / "old.png").write_bytes(b"old")
+    assert cli.install_assets(out, img, proj, force=False) == ["bg.png"]
+    assert (img / "bg.png").read_bytes() == b"project's own" and (img / "icon.png").read_bytes() == b"icon v1"
+    # re-cut: icon changes, old disappears, a hand edit is protected
+    (out / "assets" / "icon.png").write_bytes(b"icon v2")
+    (out / "assets" / "old.png").unlink()
+    (out / "assets" / "new.png").write_bytes(b"new")
+    assert cli.install_assets(out, img, proj, force=False) == ["bg.png"]
+    assert (img / "icon.png").read_bytes() == b"icon v2" and not (img / "old.png").exists()
+    (img / "icon.png").write_bytes(b"hand edit")
+    (out / "assets" / "icon.png").write_bytes(b"icon v3")
+    assert "icon.png" in cli.install_assets(out, img, proj, force=False)
+    # a stale file still referenced in src/ is kept
+    (proj / "src" / "a.scss").write_text(".x { background: url(/images/new.png); }")
+    (out / "assets" / "new.png").unlink()
+    cli.install_assets(out, img, proj, force=False)
+    assert (img / "new.png").exists()
+
+
+# ------------------------------------------------------------------ rotated / skewed / warped text
+
+class _TextLayer:
+    """Minimal psd-tools type layer: one style run, pixels = the unrotated rect [ux, uy, uw, uh] drawn through
+    the CSS matrix around the centre of what it covers."""
+    kind, visible, clipping, opacity, name = "type", True, False, 255, "Let's Go"
+
+    def __init__(self, layer_id, m=(1, 0, 0, 1), warp=None, rect=(100, 100, 120, 30)):
+        import numpy as np
+        from PIL import Image
+        self.layer_id, self.warp, self.parent = layer_id, warp, None
+        self.transform = (m[0] * 2, m[1] * 2, m[2] * 2, m[3] * 2, 0, 0)  # font size 10 x uniform scale 2
+        ux, uy, uw, uh = rect
+        cx, cy = ux + uw / 2, uy + uh / 2
+        ys, xs = np.mgrid[0:400, 0:400] + 0.5
+        det = m[0] * m[3] - m[1] * m[2]
+        u = cx + (m[3] * (xs - cx) - m[2] * (ys - cy)) / det
+        v = cy + (-m[1] * (xs - cx) + m[0] * (ys - cy)) / det
+        a = ((u >= ux) & (u <= ux + uw) & (v >= uy) & (v <= uy + uh)).astype("uint8") * 255
+        y0, y1 = np.nonzero(a.any(1))[0][[0, -1]]
+        x0, x1 = np.nonzero(a.any(0))[0][[0, -1]]
+        self.bbox = (int(x0), int(y0), int(x1) + 1, int(y1) + 1)
+        crop = a[y0:y1 + 1, x0:x1 + 1]
+        self._im = Image.merge("RGBA", [Image.fromarray(crop)] * 4)
+        self.engine_dict = {"Editor": {"Text": "Let's Go\r"}, "StyleRun": {
+            "RunArray": [{"StyleSheet": {"StyleSheetData": {"FontSize": 10, "Font": 0}}}], "RunLengthArray": [9]}}
+        self.resource_dict = {"FontSet": [{"Name": "Arial-Bold"}]}
+
+    def topil(self):
+        return self._im
+
+    def has_effects(self):
+        return False
+
+    def has_mask(self):
+        return False
+
+    def is_group(self):
+        return False
+
+
+def _plan_texts(*layers):
+    root = type("Root", (list,), {"parent": None, "layer_id": 0})(layers)
+    for l in layers:
+        l.parent = root
+    pl = plan.Planner.__new__(plan.Planner)
+    pl.g_angle, pl.split, pl.used_names, pl.prefix, pl.fmt, pl.z, pl.frames = 0.0, {}, set(), "", "png", 0, {}
+    scr = P.Screen("s", "s", 0, 0, 400, 400, None)
+    unit = {"states": [], "hidden_skipped": [], "jobs": [], "svgs": []}
+    return pl.plan_children(list(layers), scr, set(), unit, None, None, False), unit
+
+
+def test_warped_text_is_an_image_rotated_text_gets_a_transform_tiny_stays_plain():
+    import math
+    from types import SimpleNamespace as NS
+    r = math.radians(10)
+    rot = (math.cos(r), math.sin(r), -math.sin(r), math.cos(r))
+    tiny = (math.cos(0.004), math.sin(0.004), -math.sin(0.004), math.cos(0.004))  # 0.23°
+    arc = {b"warpStyle": NS(enum=b"warpArc"), b"warpValue": 50.2}
+    flat = {b"warpStyle": NS(enum=b"warpArc"), b"warpValue": 0.0}  # arc with no bend distorts nothing
+    nodes, unit = _plan_texts(_TextLayer(1, warp=arc, rect=(10, 10, 120, 30)),
+                              _TextLayer(2, rot, rect=(10, 200, 120, 30)),
+                              _TextLayer(3, (1, 0, -0.285, 1), warp=flat, rect=(200, 10, 120, 30)),
+                              _TextLayer(4, tiny, rect=(200, 200, 120, 30)))
+    by_psd = {n["psd"] if isinstance(n["psd"], int) else n["psd"][0]: n for n in nodes}
+    warped = by_psd[1]
+    assert warped["type"] == "image" and warped["text_baked"] and warped["content"] == "Let's Go"
+    assert warped["warp"] == {"style": "arc", "bend": 50.2} and warped["id"] == "text_let_s_go"
+    assert [j for j in unit["jobs"] if j["node"] == warped["id"]][0]["show"] == [1]  # cut with its text visible
+    rotated, skewed, plain = by_psd[2], by_psd[3], by_psd[4]
+    assert rotated["type"] == "text" and rotated["transform"]["rotation_deg"] == 10.0
+    assert rotated["css"]["transform"].startswith("matrix(0.98481, 0.17365, -0.17365, 0.98481")
+    fx, fy, fw, fh = rotated["transform"]["box"]  # the unrotated ink box is recovered from the rotated pixels
+    assert abs(fx - 10) <= 1 and abs(fy - 200) <= 1 and abs(fw - 120) <= 1.5 and abs(fh - 30) <= 1.5
+    assert rotated["box"][3] > 45  # the manifest box stays the rotated (axis-aligned) ink box
+    assert skewed["type"] == "text" and skewed["transform"]["skew_deg"] == pytest.approx(-15.91, abs=0.01)
+    assert plain["type"] == "text" and "transform" not in plain and "transform" not in plain["css"]
+
+
+def test_draft_places_rotated_text_unrotated_and_turns_it_around_the_ink_centre():
+    from psd2ui import draft
+    n = {"type": "text", "id": "t2", "psd": 2, "z": 1, "box": [0, 180, 140, 60], "content": "Let's Go",
+         "font_postscript": "Arial-Bold", "css": {"font-size": "20px", "line-height": "24px", "color": "#fff",
+                                                  "transform": "matrix(0.985, 0.174, -0.174, 0.985, 0, 0)"},
+         "transform": {"matrix": [0.985, 0.174, -0.174, 0.985], "origin": [70, 215], "box": [10, 200, 120, 30]}}
+    img = {"type": "image", "id": "badge", "z": 2, "file": "assets/badge.png", "box": [300, 300, 20, 20]}
+    group = {"type": "group", "id": "g1", "name": "card", "box": [0, 180, 320, 140], "children": [n, img]}
+    html, css, _ = draft.build({"size": [400, 400], "tree": [group]}, {}, {}, "u")
+    rules = css.split("\n")
+    rule = next(r for r in rules if r.startswith(".text-"))
+    box, _ = draft.line_box(n, {})  # no font file: line box centred on the unrotated ink box
+    assert box[:2] == [10, pytest.approx(215 - 12)]
+    assert "left: 0px" in rule and "matrix(0.985, 0.174, -0.174, 0.985, 0, 0)" in rule  # group starts at the text
+    assert "transform-origin: 60px 12px" in rule  # the ink centre, in the element's own box
+    # siblings keep their place in the group
+    assert "left: 290px; top: 97px;" in next(r for r in rules if r.startswith(".badge "))
+
+
+def test_text_check_measures_rotated_text_in_its_frame_and_flags_pivot_and_missing_transform():
+    m = [0.985, 0.174, -0.174, 0.985]
+    t = {"psd": 2, "content": "Let's Go", "box": [10, 200, 120, 30], "size": 20.0, "color": None, "family": "",
+         "align": "left", "matrix": m, "origin": [70, 215]}
+    d = {"text": "Let's Go", "psd": "2", "x": 10, "y": 200, "w": 120, "h": 30, "depth": 3, "fontSize": 20.0,
+         "fontFamily": "Arial", "fontWeight": "700", "color": "rgb(255, 255, 255)", "fill": None,
+         "matrix": m, "origin": [70, 215]}
+    assert compare.text_check([t], [d], 4)[0]["issues"] == []
+    # same unrotated spot, but turned around a pivot 60px off: the ink lands elsewhere
+    issues = compare.text_check([t], [dict(d, origin=[10, 215])], 4)[0]["issues"]
+    assert any("offset" in i for i in issues)
+    issues = compare.text_check([t], [dict(d, matrix=None, origin=None)], 4)[0]["issues"]
+    assert any("no CSS transform" in i for i in issues)
+    plain = {k: v for k, v in t.items() if k not in ("matrix", "origin")}
+    assert any("unexpected CSS transform" in i for i in compare.text_check([plain], [d], 4)[0]["issues"])
+
+
+# ------------------------------------------------------------------ verify DIR --unit: derived inputs
+
+def _verify_design(tmp_path):
+    btn = {"type": "image", "id": "btn", "name": "THỂ LỆ", "file": "assets/btn.png", "box": [1500, 50, 120, 40]}
+    tab = {"type": "text", "id": "t5", "psd": 5, "content": "Dự Đoán", "box": [700, 300, 100, 30]}
+    manifests = {
+        "s": {"kind": "screen", "screen": "s", "size": [1920, 1080], "state_units": ["p", "x"],
+              "tree": [{"type": "group", "id": "g1", "box": [0, 0, 1920, 100], "children": [btn]}]},
+        "p": {"kind": "state", "screen": "s", "size": [1920, 1080], "state_units": ["tab"], "tree": [tab]},
+        "tab": {"kind": "state", "screen": "s", "size": [1920, 1080], "tree": []},
+        "x": {"kind": "state", "screen": "s", "size": [1920, 1080], "tree": []},
+    }
+    mp = {"units": {"s": {"role": "screen", "route": "/"},
+                    "p": {"role": "modal", "component": "ModalRules", "trigger": "click 'THỂ LỆ' (`btn` in s)"},
+                    "tab": {"role": "tab", "trigger": "click “Dự Đoán” (`t5` in p)"}}}
+    ldir = tmp_path / "s" / "layout"
+    ldir.mkdir(parents=True)
+    (ldir / "layout.css").write_text(".menu .rules:hover { background: url('assets/btn.png'); }\n.other { color: red; }")
+    return manifests, mp
+
+
+def test_verify_plan_puts_popups_on_their_screen_route_and_opens_them_top_down(tmp_path):
+    from psd2ui import compare
+    manifests, mp = _verify_design(tmp_path)
+    s = compare.unit_plan(tmp_path, "s", mp, manifests)
+    assert (s["route"], s["selector"], s["isolate"], s["opens"], s["skip"]) == ("/", None, False, [], None)
+    assert s["ref"] == tmp_path / "s" / "reference.png" and s["out"] == tmp_path / "verify" / "s"
+    p = compare.unit_plan(tmp_path, "p", mp, manifests)
+    assert (p["route"], p["selector"], p["isolate"]) == ("/", ".ReactModal__Overlay", True)
+    [step] = p["opens"]
+    assert step["target"] == {"text": "THỂ LỆ", "files": ["btn.png"], "cls": ["rules"], "box": [1500, 50, 120, 40],
+                              "stage": [1920, 1080], "frame": ["#main-body", ".stage"]}
+    # a tab inside the popup: open the popup first, then click the tab, measured inside the popup's layer
+    t = compare.unit_plan(tmp_path, "tab", mp, manifests)
+    assert [o["unit"] for o in t["opens"]] == ["p", "tab"] and t["selector"] == ".ReactModal__Overlay"
+    assert t["opens"][1]["target"]["frame"] == [".ReactModal__Overlay"] and t["opens"][1]["target"]["text"] == "Dự Đoán"
+    # alerts are captured on the sweetalert container; hidden states with no trigger cannot be opened
+    mp["units"]["p"]["role"] = "alert"
+    assert compare.unit_plan(tmp_path, "p", mp, manifests)["selector"] == ".swal2-container"
+    x = compare.unit_plan(tmp_path, "x", mp, manifests)
+    assert x["route"] == "/" and x["opens"] == [] and "no mapping.json entry" in x["skip"]
+    del mp["units"]["s"]["route"]
+    assert compare.unit_plan(tmp_path, "p", mp, manifests)["route"] is None
+
+
+def test_verify_explicit_flags_override_the_derived_plan(tmp_path):
+    from psd2ui import compare
+    manifests, mp = _verify_design(tmp_path)
+    plan = compare.unit_plan(tmp_path, "p", mp, manifests)
+    same = compare.override(plan, ref=None, selector=None, clicks=[], isolate=None)
+    assert same == plan
+    o = compare.override(plan, selector=".swal2-popup", clicks=["#open"], isolate=False, route="/rules")
+    assert (o["selector"], o["clicks"], o["isolate"], o["route"], o["opens"]) == (".swal2-popup", ["#open"], False,
+                                                                                  "/rules", [])
+    x = compare.unit_plan(tmp_path, "x", mp, manifests)
+    assert compare.override(x, clicks=["#tab-x"])["skip"] is None   # --click opens what the mapping cannot
+
+
+@pytest.mark.parametrize("trigger,expected", [
+    ("click 'THỂ LỆ' (`the_le` in fix_1308)", {"text": "THỂ LỆ", "id": "the_le", "unit": "fix_1308"}),
+    ("click “Nhận quà”", {"text": "Nhận quà", "id": None, "unit": None}),
+    ("tab `g12`", {"text": None, "id": "g12", "unit": None}),
+    (None, {"text": None, "id": None, "unit": None}),
+])
+def test_verify_parse_trigger(trigger, expected):
+    from psd2ui import compare
+    assert compare.parse_trigger(trigger) == expected
+
+
+def test_verify_page_url_appends_the_route_to_the_app_root():
+    from psd2ui import compare
+    assert compare.page_url("http://localhost:5173", "/") == "http://localhost:5173/"
+    assert compare.page_url("http://localhost:5173/event/", "/ranking") == "http://localhost:5173/event/ranking"
+    assert compare.page_url("http://localhost:5173/x?y=1", None) == "http://localhost:5173/x?y=1"

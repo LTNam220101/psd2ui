@@ -257,6 +257,64 @@ def _s(v) -> str:
     return str(getattr(v, "value", v)).strip("\x00")
 
 
+TRANSFORM_MIN_DEG = 0.5  # rotation / skew below this stays plain text
+
+
+def text_transform(layer) -> dict | None:
+    """Rotation / skew of a text layer's transform, None when near-identity (|rotation| and |skew| < 0.5°).
+    matrix = CSS matrix(a, b, c, d) with the uniform scale (already in the font size) divided out."""
+    a, b, c, d = (float(v) for v in layer.transform[:4])
+    s = math.sqrt(abs(a * d - b * c)) or 1.0
+    a, b, c, d = a / s, b / s, c / s, d / s
+    rotation = math.degrees(math.atan2(b, a))
+    skew = math.degrees(math.atan2(a * c + b * d, a * d - b * c))
+    if abs(rotation) < TRANSFORM_MIN_DEG and abs(skew) < TRANSFORM_MIN_DEG:
+        return None
+    return {"matrix": [round(v, 5) for v in (a, b, c, d)], "rotation_deg": round(rotation, 2),
+            "skew_deg": round(skew, 2)}
+
+
+def text_warp(layer) -> dict | None:
+    """Photoshop Warp Text (arc, flag, …) of a text layer, None when there is none or it distorts nothing."""
+    w = getattr(layer, "warp", None)
+    if w is None:
+        return None
+    style = getattr(w.get(b"warpStyle"), "enum", w.get(b"warpStyle")) or b""
+    style = (style.decode("latin-1") if isinstance(style, bytes) else str(style)).removeprefix("warp")
+    vals = {k: round(num(w.get(key, 0)), 1) for k, key in (("bend", b"warpValue"), ("horizontal", b"warpPerspective"),
+                                                            ("vertical", b"warpPerspectiveOther"))}
+    if not style or style.lower() == "none" or not any(vals.values()):
+        return None
+    return {"style": style[0].lower() + style[1:], **{k: v for k, v in vals.items() if v}}
+
+
+def text_frame(layer, matrix: list[float]) -> dict | None:
+    """Where the text sits before its transform: the layer's pixels mapped back through matrix around the centre of
+    its ink box. origin = that centre (the CSS transform-origin), box = unrotated ink box [x, y, w, h]; canvas px.
+    None when the layer has no pixels to measure."""
+    import numpy as np
+    x0, y0, x1, y1 = layer.bbox
+    if x1 <= x0 or y1 <= y0:
+        return None
+    im = layer.topil()
+    if im is None or "A" not in im.getbands():
+        return None
+    ys, xs = np.nonzero(np.asarray(im.getchannel("A")) > 0)
+    if not len(xs):
+        return None
+    a, b, c, d = matrix
+    det = a * d - b * c
+    if abs(det) < 1e-6:
+        return None
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    px, py = xs + x0 + 0.5 - cx, ys + y0 + 0.5 - cy  # pixel centres relative to the pivot
+    ux, uy = (d * px - c * py) / det, (-b * px + a * py) / det
+    fx0, fy0 = float(ux.min()) - 0.5 + cx, float(uy.min()) - 0.5 + cy
+    fx1, fy1 = float(ux.max()) + 0.5 + cx, float(uy.max()) + 0.5 + cy
+    return {"origin": [round(cx, 2), round(cy, 2)],
+            "box": [round(fx0, 2), round(fy0, 2), round(fx1 - fx0, 2), round(fy1 - fy0, 2)]}
+
+
 def text_info(layer, g_angle: float, inherited_overlay: str | None = None) -> dict:
     """inherited_overlay: colour of the nearest ancestor group's ColorOverlay (it repaints the text)."""
     ed = layer.engine_dict
@@ -264,7 +322,6 @@ def text_info(layer, g_angle: float, inherited_overlay: str | None = None) -> di
     fonts = [_s(f["Name"]) for f in rd["FontSet"]]
     a, b, c, d_, _, _ = (float(v) for v in layer.transform)
     scale = math.sqrt(abs(a * d_ - b * c)) or 1.0
-    rotation = round(math.degrees(math.atan2(b, a)), 2)
     default_style = {}
     try:
         default_style = dict(rd["StyleSheetSet"][0]["StyleSheetData"])
@@ -322,6 +379,10 @@ def text_info(layer, g_angle: float, inherited_overlay: str | None = None) -> di
         "effective_color": overlay["color"] if overlay else (inherited_overlay or main["color"]),
         "gradient": gradient.get("gradient") if gradient else None,
     }
-    if abs(rotation) > 0.05:
-        info["rotation_deg"] = rotation
+    tr = text_transform(layer)
+    if tr:
+        info["transform"] = tr
+    warp = text_warp(layer)
+    if warp:
+        info["warp"] = warp
     return info

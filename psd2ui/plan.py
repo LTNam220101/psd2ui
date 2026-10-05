@@ -13,8 +13,9 @@ Cut rules (deterministic; steer them with layer-name prefixes or mapping.json "s
   4. A group with text -> split: its text layers become HTML text, its other children are
      clustered: overlapping siblings merge into one image unless an HTML text sits between them
      in the stacking order and overlaps.
-  5. Text whose effects CSS cannot reproduce (bevel, satin, inner glow/shadow, pattern) or that
-     is rotated -> baked into an image with its text.
+  5. Text whose effects CSS cannot reproduce (bevel, satin, inner glow/shadow, pattern) -> baked into an image
+     with its text. Warp Text (arc, flag…) -> its own image (manifest keeps `content` and `warp`).
+     Rotated / skewed text (>= 0.5°) stays HTML text with a `transform` (CSS matrix, unrotated ink box, origin).
   6. A lone rectangle / rounded rectangle shape without complex effects -> CSS box.
      A lone plain vector shape (solid fill/stroke, no effects) -> SVG.
   7. Layers listed in <out>/mapping.json "split" -> their own image, even inside a text-less group.
@@ -83,6 +84,7 @@ class Planner:
         self.screens = {s.slug: s for s in P.screens(psd, psd_path.stem)}
         self.used_names: set[str] = set()
         self.z = 0
+        self.frames: dict[int, dict | None] = {}  # text layer id -> unrotated ink box (P.text_frame)
 
     def contains_split(self, group) -> bool:
         return bool(self.split) and any(d.layer_id in self.split for d in group.descendants())
@@ -125,7 +127,13 @@ class Planner:
             info = P.text_info(layer, self.g_angle)
         except Exception:
             return False
-        return abs(info.get("rotation_deg", 0)) < 0.5
+        # rotated / skewed text stays HTML with a CSS transform, unless its unrotated box cannot be measured
+        return "transform" not in info or self.text_frame(layer, info["transform"]["matrix"]) is not None
+
+    def text_frame(self, layer, matrix: list[float]) -> dict | None:
+        if layer.layer_id not in self.frames:
+            self.frames[layer.layer_id] = P.text_frame(layer, matrix)
+        return self.frames[layer.layer_id]
 
     def render_job(self, members: list, forced: set[int], hide_text: bool, transparent: bool = True) -> dict:
         path_ids, hide, keep = set(), set(), set()
@@ -238,6 +246,13 @@ class Planner:
         node = {"type": "text", "id": f"t{layer.layer_id}", "psd": layer.layer_id, "z": self.next_z(),
                 "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0], "content": info["content"],
                 "font_postscript": m["font"], "css": css}
+        tr = info.get("transform")
+        if tr:  # rotated / skewed: laid out unrotated at frame box, then CSS-transformed around origin
+            fr = self.text_frame(layer, tr["matrix"])
+            fx, fy, fw, fh = fr["box"]
+            node["transform"] = {**tr, "origin": [round(fr["origin"][0] - scr.x, 2), round(fr["origin"][1] - scr.y, 2)],
+                                 "box": [round(fx - scr.x, 2), round(fy - scr.y, 2), fw, fh]}
+            css["transform"] = "matrix(" + ", ".join(f"{v:g}" for v in tr["matrix"]) + ", 0, 0)"
         if info.get("runs"):
             node["runs"] = [{"text": r["text"], "font_postscript": r["font"], "size": r["size"],
                              "color": r["color"], "weight": r["weight"]} for r in info["runs"]]
@@ -303,6 +318,14 @@ class Planner:
             elif c.layer_id in self.split:
                 items.append({"kind": "vis", "layers": [c], "bbox": bb, "solo": True,
                               "forced_name": P.slugify(self.split[c.layer_id] or "item")})
+            elif c.kind == "type" and P.text_warp(c):  # Warp Text (arc, flag…): CSS cannot bend glyphs -> own image
+                try:
+                    content = P.text_info(c, self.g_angle)["content"]
+                except Exception:  # malformed engine data: the layer name is all we know
+                    content = c.name
+                items.append({"kind": "warp", "layers": [c], "bbox": bb, "solo": True, "keep_text": True,
+                              "warp": P.text_warp(c), "content": content,
+                              "forced_name": clean_name("text " + content[:32])})  # text_10_trieu_luot_daily_spin
             elif c.kind == "type":
                 items.append({"kind": "text" if self.text_css_ok(c) else "bake", "layers": [c], "bbox": bb})
             elif c.is_group() and (self.visible_texts(c, forced) or self.contains_split(c)):
@@ -316,9 +339,11 @@ class Planner:
                     and not items[0].get("solo"):
                 unit["background"].append(items.pop(0)["layers"][0])
 
-        # cluster overlapping visual items (transitively) unless an HTML text/group between them overlaps
+        # cluster overlapping visual items (transitively) unless an HTML text/group (or a warped-text image, which
+        # must stay between them in the stacking order) between them overlaps
         def blocked(cl, it, pos):
-            return any(b["kind"] in ("text", "group") and inter(b["bbox"], it["bbox"]) for b in items[cl["last"] + 1:pos])
+            return any(b["kind"] in ("text", "group", "warp") and inter(b["bbox"], it["bbox"])
+                       for b in items[cl["last"] + 1:pos])
 
         clusters: list[dict] = []
         for pos, it in enumerate(items):
@@ -384,8 +409,12 @@ class Planner:
         name = self.asset_name(base)
         job = self.render_job(layers, forced, hide_text=not bake)
         unit["jobs"].append({"node": name, "file": f"assets/{name}.{self.fmt}", "trim": True, **job})
-        return {"type": "image", "id": name, **node, "file": f"assets/{name}.{self.fmt}", "box": None,
-                "text_baked": bake}
+        out = {"type": "image", "id": name, **node, "file": f"assets/{name}.{self.fmt}", "box": None,
+               "text_baked": bake}
+        if cl["items"][0]["kind"] == "warp":  # what the warped text says, for the agent (alt text, fields)
+            out["content"] = cl["items"][0]["content"]
+            out["warp"] = cl["items"][0]["warp"]
+        return out
 
     def plan_unit(self, slug: str, kind: str, scr: P.Screen, children: list, forced: set[int],
                   root=None) -> dict:

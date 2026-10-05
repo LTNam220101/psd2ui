@@ -4,7 +4,8 @@ page that already passes the checks instead of copying hundreds of numbers by ha
 - images/svgs/boxes: exact boxes; PSD groups become nested containers (children relative to their group)
 - rows/columns of equal siblings with equal gaps become flex containers with `gap`
 - text: the CSS line box is computed back from the PSD ink box with the font's real metrics (ascent/descent and
-  glyph bounds of the actual characters), so it lands where Photoshop drew it
+  glyph bounds of the actual characters), so it lands where Photoshop drew it; rotated / skewed text is placed at its
+  unrotated ink box and gets the PSD transform as CSS `matrix()` around the ink centre
 - mapping.json: data-field / data-list / data-anim, plus the animation CSS of the motion presets
 What is left to the agent: semantic names, more flex/grid where it makes sense, buttons/links, popups.
 """
@@ -64,13 +65,14 @@ def ink_metrics(n: dict, font_table: dict, line: str | None = None, strut: bool 
 def line_box(n: dict, font_table: dict) -> tuple[list[float], dict]:
     """(CSS line box [x, y, w, h], extra css) of a manifest text node, computed back from the PSD ink box with the
     font metrics: baseline = line top + (line-height + max(ascent - descent)) / 2, ink top = baseline - highest
-    glyph. Shared by the draft and the check."""
+    glyph. Rotated / skewed text: the unrotated ink box (transform.box), before its CSS transform. Shared by the
+    draft and the check."""
     c = n["css"]
     size = float(c["font-size"].rstrip("px"))
     lh = float(c["line-height"].rstrip("px"))
     content = n["content"].upper() if c.get("text-transform") == "uppercase" else n["content"]
     lines = content.split("\n")
-    ix, iy, iw, ih = n["box"]
+    ix, iy, iw, ih = n["transform"]["box"] if n.get("transform") else n["box"]
     align = c.get("text-align", "left")
     if text_runs(n, font_table):
         mets = [ink_metrics(n, font_table)]
@@ -254,8 +256,20 @@ class Draft:
                 css = dict(n["css"], **{"font-family": f"\"{face['family']}\"", "font-weight": face["weight"]})
                 css.pop("text-align", None)
                 align = n["css"].get("text-align", "left")
+                wrap = None
+                if n.get("transform"):  # rotate / skew around the ink centre, as Photoshop placed it
+                    px, py = n["transform"]["origin"]
+                    css["transform-origin"] = f"{_px(px - b[0])} {_px(py - b[1])}"
+                    anim = self.anims.get(nid or "")
+                    if anim and "transform" in "".join(motion.PRESETS[anim["preset"]][1:]):
+                        # the animation's transform would replace the static one: animate a wrapper instead
+                        wrap = self.cls(c + "-motion")
+                        self.rule(f".{wrap}", {**pos, "width": _px(b[2]), "height": _px(b[3])})
+                        wrap_attrs = self.motion_attr(nid, f".{wrap}", None)
+                        pos = {"position": "absolute", "left": "0px", "top": "0px"}
                 self.rule(sel, {**pos, "width": _px(b[2]), "margin": "0", **css, "text-align": align, **extra})
-                attrs += self.motion_attr(nid, sel, None)
+                if not wrap:
+                    attrs += self.motion_attr(nid, sel, None)
                 runs = text_runs(n, self.fonts)
                 if runs:  # one span per styled run; the element keeps the main style
                     parts = []
@@ -268,7 +282,11 @@ class Draft:
                 else:
                     text = "<br>".join(_esc(x) for x in n["content"].split("\n"))
                 tag = "p" if "\n" in n["content"] or b[3] > float(n["css"]["line-height"].rstrip("px")) * 1.5 else "span"
-                out.append(f'{pad}<{tag} class="{c}" data-psd="{n["psd"]}"{attrs}>{text}</{tag}>')
+                el = f'<{tag} class="{c}" data-psd="{n["psd"]}"{attrs}>{text}</{tag}>'
+                if wrap:
+                    out += [f'{pad}<div class="{wrap}"{wrap_attrs}>', f"{pad}  {el}", f"{pad}</div>"]
+                else:
+                    out.append(pad + el)
         return out
 
 

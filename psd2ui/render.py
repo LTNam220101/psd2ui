@@ -313,7 +313,16 @@ def shape_svg(layer, canvas_w: int, canvas_h: int) -> str | None:
         col = P.rgb_hex(content.get(b"Clr ")) if hasattr(content, "get") else None
         if col is None:
             return None
-        attrs.append(f'stroke="{col}" stroke-width="{float(stroke.line_width):g}"')
+        width = float(stroke.line_width)
+        attrs.append(f'stroke="{col}" stroke-width="{width:g}"')
+        # Photoshop dash lengths and offset are multiples of the stroke width.
+        dash = [float(v) * width for v in (stroke.line_dash_set or [])]
+        if dash:
+            attrs.append(f'stroke-dasharray="{" ".join(f"{v:g}" for v in dash)}"')
+            if stroke.line_dash_offset:
+                attrs.append(f'stroke-dashoffset="{float(stroke.line_dash_offset) * width:g}"')
+        if stroke.line_cap_type in ("round", "square"):
+            attrs.append(f'stroke-linecap="{stroke.line_cap_type}"')
     if layer.opacity < 255:
         attrs.append(f'opacity="{layer.opacity / 255:.3f}"')
     w, h = x1 - x0, y1 - y0

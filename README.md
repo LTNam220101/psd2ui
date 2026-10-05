@@ -58,8 +58,8 @@ psd2ui assets  DESIGN.psd --out design/event --prefix event_   # re-cut with the
 psd2ui layout  design/event --project .     # -> TASK.md + generated draft round_0.md, already checked -> FIX.md
 psd2ui layout  design/event --project . --check [--unit NAME]  # agent improves into round_1.md…, re-check
 psd2ui react   design/event                 # component names from mapping.json (or --name unit=Name)
-psd2ui install design/event --project . [--force]
-psd2ui verify  --ref design/event/<unit>/reference.png --url http://localhost:5173/ --spec design/event/spec.json
+psd2ui install design/event --project . [--force]   # re-run after a re-cut: updates the images it installed
+psd2ui verify  design/event --unit all --url http://localhost:5173 --project . [--viewports default]
 ```
 
 `psd2ui run DESIGN.psd --out design/event --project .` does extract + assets and stops at the first task file.
@@ -124,7 +124,11 @@ matches the app. `install` writes each popup's styles as a `// psd2ui:<unit> beg
 3. Group without visible text → one image.
 4. Group with text → text becomes HTML; other children are clustered: overlapping siblings merge into one
    image unless an HTML text lies between them in the stacking order.
-5. Text with effects CSS cannot reproduce (bevel, satin, inner glow/shadow, pattern) or rotated → baked image.
+5. Text with effects CSS cannot reproduce (bevel, satin, inner glow/shadow, pattern) → baked image. Warp Text (arc,
+   flag…) → its own image `text_<slug>` (manifest keeps `content` and `warp`). Rotated / skewed text (≥ 0.5°) stays
+   HTML: the manifest gives the PSD `transform` (CSS `matrix()`, unrotated ink box, pivot); the draft lays it out
+   unrotated and turns it around the ink centre; the text check measures it in its own frame and reports a missing or
+   wrong transform or pivot. Smaller transforms stay plain text. spec.md shows `warp=…` / `rotate=… skew=…`.
 6. Lone rectangle / rounded-rectangle shape → CSS box; lone plain vector shape → SVG.
 7. Clipping masks go with their base; adjustment layers above an asset are kept so colours match.
 8. `mapping.json` `split` layers → their own image, even inside a text-less group (dynamic items in artwork).
@@ -185,6 +189,21 @@ already matches the PSD instead of copying numbers by hand (`--no-draft` to skip
 
 Measured on 3 PSDs (10 units, 89 texts, fonts from FCM.challenge): 0 text issues, pixel mismatch 0–4.2 %, 12–27 s
 per PSD, no tokens. Popup units (`role` modal/alert) get no draft yet (they need the Modal/sweetalert skeleton).
+
+## Verify by unit
+
+`psd2ui verify design/event --unit <unit>|all --url <app root> [--project .]` derives everything from mapping.json and
+the manifests: reference + manifest, route (own or the parent screen's), and for popups the overlay
+(`.ReactModal__Overlay` / `.swal2-container`, page behind hidden — the reference is the popup on black) and the clicks
+that open it, resolved from the mapping `trigger` by the image it shows, its CSS-module class or its text, nearest to
+the PSD box. Unresolvable triggers print the exact `--click` to add; explicit flags win. `--unit all` prints and writes
+`verify/summary.md` (unit, mismatch, texts off, images off, viewport problems).
+
+## Install updates
+
+`install` keeps a ledger (`<out>/.cache/installed.json`) of the images it wrote. After a re-cut it updates those in
+place, never touches images the project already had or that were edited since (unless `--force`), and removes images
+it installed that the cut no longer produces — unless something in `src/` still references them (then it says so).
 
 ## Prefilled mapping
 

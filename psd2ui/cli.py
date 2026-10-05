@@ -13,12 +13,14 @@ The judgement steps (map, layout) are done by whoever runs the CLI:
   psd2ui layout  DIR [--check]                 Flexbox/Grid HTML/CSS per unit, verified against the PSD
   psd2ui react   DIR                           layout -> DIR/react/<Component>/{index.tsx,Style.module.scss}
   psd2ui install DIR --project PATH            copy assets -> public/images, components -> src/pages
-  psd2ui verify  --ref PNG --url URL           diff any page (e.g. the running React app) against a reference
+  psd2ui verify  DIR --unit U|all --url URL    diff the running app against each unit (inputs from mapping.json)
+  psd2ui verify  --ref PNG --url URL           diff any page against a reference
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -247,6 +249,55 @@ def same_image(a: Path, b: Path) -> bool:
     return float(np.abs(np.asarray(ia, np.int16) - np.asarray(ib, np.int16)).mean()) < 2.0
 
 
+def _sha1(p: Path) -> str:
+    return hashlib.sha1(p.read_bytes()).hexdigest()
+
+
+def install_assets(out: Path, img_dir: Path, project: Path, force: bool) -> list[str]:
+    """Copy <out>/assets to public/images. The ledger <out>/.cache/installed.json remembers what psd2ui wrote, so a
+    re-cut updates its own files in place (never a file the project already had, or one edited since, unless
+    --force) and lists files it installed earlier that the cut no longer produces (deleted when nothing in src/
+    references them). Returns the names kept as they were."""
+    ledger_f = out / ".cache" / "installed.json"
+    ledger_all = json.loads(ledger_f.read_text(encoding="utf-8")) if ledger_f.exists() else {}
+    ledger: dict[str, str] = ledger_all.get(str(project.resolve()), {})
+    current = {f.name: f for f in sorted((out / "assets").glob("*")) if f.is_file()}
+    skipped, added, updated = [], 0, 0
+    for name, f in current.items():
+        dest = img_dir / name
+        new = _sha1(f)
+        if dest.exists():
+            have = _sha1(dest)
+            if have == new:
+                ledger[name] = new
+                continue
+            if not force and ledger.get(name) != have:  # the project's own file, or edited after install
+                skipped.append(name)
+                continue
+            updated += 1
+        else:
+            added += 1
+        shutil.copy2(f, dest)
+        ledger[name] = new
+    stale = [n for n in ledger if n not in current]
+    src_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore")
+                         for p in (project / "src").rglob("*") if p.is_file() and p.suffix in
+                         (".ts", ".tsx", ".js", ".jsx", ".scss", ".css")) if stale else ""
+    for n in stale:
+        dest = img_dir / n
+        if n in src_text:
+            log(f"stale asset {n}: no longer cut, but still referenced in src/ — replace the reference, re-run install")
+            continue
+        if dest.exists() and _sha1(dest) == ledger[n]:
+            dest.unlink()
+        del ledger[n]
+    ledger_all[str(project.resolve())] = ledger
+    ledger_f.parent.mkdir(parents=True, exist_ok=True)
+    ledger_f.write_text(json.dumps(ledger_all, indent=1, sort_keys=True), encoding="utf-8")
+    log(f"assets -> {img_dir}: {added} added, {updated} updated" + (f", {len(skipped)} kept" if skipped else ""))
+    return skipped
+
+
 def cmd_install(a) -> None:
     out, project = Path(a.out), Path(a.project).expanduser()
     if not (project / "package.json").exists():
@@ -254,14 +305,7 @@ def cmd_install(a) -> None:
     rdir = out / "react"
     img_dir = project / "public" / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
-    skipped = []
-    for f in sorted((out / "assets").glob("*")):
-        dest = img_dir / f.name
-        if dest.exists() and not a.force:
-            skipped.append(f.name)
-            continue
-        shutil.copy2(f, dest)
-    log(f"installed assets -> {img_dir}")
+    skipped = install_assets(out, img_dir, project, a.force)
     for d in sorted((rdir / "pages").glob("*")) if (rdir / "pages").exists() else []:
         dest = project / "src" / "pages" / d.name
         if dest.exists() and not a.force:
@@ -329,6 +373,12 @@ def cmd_bench(a) -> None:
 
 
 def cmd_verify(a) -> None:
+    if a.design:
+        if not a.unit:
+            sys.exit("verify DIR needs --unit <unit> (repeatable) or --unit all")
+        return verify_units(a)
+    if a.unit or not a.ref:
+        sys.exit("verify needs DIR --unit <unit> (e.g. psd2ui verify design/event --unit all --url URL), or --ref PNG")
     ref = Path(a.ref)
     targets = None
     if a.manifest:
@@ -340,7 +390,76 @@ def cmd_verify(a) -> None:
                 shot_path=Path(a.shot) if a.shot else None, targets=targets, selector=a.selector,
                 clicks=a.click or [], wait=a.wait, freeze=a.animations == "freeze", threshold=a.threshold,
                 tol=a.tol, viewports=compare.parse_viewports(a.viewports) if a.viewports else (),
-                cover=not a.background_fit, log=log)
+                cover=not a.background_fit, isolate=bool(a.isolate), log=log)
+
+
+def verify_units(a) -> None:
+    """verify DIR --unit U|all: --ref, --manifest, --out, the route, the captured element and the clicks that open a
+    popup/state come from mapping.json and the unit manifests (compare.unit_plan); explicit flags win."""
+    out = Path(a.design)
+    mp = M.load(out)
+    names = units_in(out, None)
+    every = "all" in a.unit
+    todo = names if every else units_in(out, a.unit)
+    given = {"ref": a.ref, "manifest": a.manifest, "out": a.out, "shot": a.shot, "click": a.click,
+             "selector": a.selector, "route": a.route}
+    if len(todo) > 1 and any(given.values()):
+        sys.exit(f"--{'/--'.join(k for k, v in given.items() if v)} apply to one unit: use them with a single --unit")
+    if not a.url and not a.shot:
+        sys.exit("verify DIR --unit needs --url (the app root, e.g. http://localhost:5173)")
+    manifests = {u: json.loads((out / u / "manifest.json").read_text(encoding="utf-8")) for u in names}
+    table = fonts.resolve(Path(a.project).expanduser(), None) if a.project else None
+    viewports = compare.parse_viewports(a.viewports) if a.viewports else ()
+    rows = []
+    for u in todo:
+        plan = compare.override(compare.unit_plan(out, u, mp, manifests), ref=a.ref, manifest=a.manifest, out=a.out,
+                                route=a.route, selector=a.selector, clicks=a.click or [], isolate=a.isolate)
+        if every and u not in mp.get("units", {}) and plan["route"] is None and not plan["skip"]:
+            plan["skip"] = f"{u} has no mapping.json entry (no route)"
+        url = compare.page_url(a.url, plan["route"]) if a.url else None
+        if plan["skip"]:
+            log(f"[{u}] skipped: {plan['skip']}; open it with --click '<CSS selector>'"
+                + (f": psd2ui verify {a.design} --unit {u} --url {a.url} --click '<selector>'" if not every else ""))
+            rows.append(compare.summary_row(u, skipped=plan["skip"]))
+            continue
+        clicks = plan["clicks"]
+        if plan["opens"] and url and not a.shot:
+            clicks, how, problem = compare.resolve_opening(url, tuple(manifests[u]["size"]), plan, a.wait)
+            for h in how:
+                log(f"[{u}] trigger {h}")
+            if problem:
+                log(f"[{u}] {problem}" + (f"\n  e.g. psd2ui verify {a.design} --unit {u} --url {a.url} "
+                                          "--click '<selector>'" if not every else ""))
+                rows.append(compare.summary_row(u, skipped=problem.split("; pass")[0]))
+                continue
+        log(f"[{u}] {url or a.shot}" + (f" route {plan['route']}" if plan["route"] else " (no route in mapping.json: "
+                                                                                         "--url as is)")
+            + (f", element {plan['selector']}" if plan["selector"] else "")
+            + (f", clicks {' '.join(clicks)}" if clicks else "") + (", page behind hidden" if plan["isolate"] else ""))
+        ref = Path(plan["ref"])
+        if a.spec and not a.manifest:
+            targets = compare.targets_from_spec(json.loads(Path(a.spec).read_text(encoding="utf-8")), ref)
+        else:
+            targets = compare.targets_from_manifest(json.loads(Path(plan["manifest"]).read_text(encoding="utf-8")), table)
+        try:
+            rep = compare.run(ref, Path(plan["out"]), url=url, shot_path=Path(a.shot) if a.shot else None,
+                              targets=targets, selector=plan["selector"], clicks=clicks, wait=a.wait,
+                              freeze=a.animations == "freeze", threshold=a.threshold, tol=a.tol, viewports=viewports,
+                              cover=not a.background_fit, isolate=plan["isolate"], log=lambda m, u=u: log(f"[{u}] {m}"))
+        except Exception as e:  # one broken unit (timeout, missing file) must not stop `--unit all`
+            if len(todo) == 1:
+                raise
+            log(f"[{u}] failed: {e}")
+            rows.append(compare.summary_row(u, skipped=f"failed: {str(e).splitlines()[0]}"))
+            continue
+        rows.append(compare.summary_row(u, {**rep, "report": str(Path(plan["out"]) / "report.md")}))
+    if len(todo) > 1:
+        table_md = compare.summary_table(rows)
+        (out / "verify").mkdir(parents=True, exist_ok=True)
+        (out / "verify" / "summary.md").write_text(table_md, encoding="utf-8")
+        log("\n" + table_md + f"-> {out / 'verify' / 'summary.md'}")
+    elif rows and rows[0]["note"].startswith("skipped"):
+        sys.exit(1)
 
 
 def cmd_run(a) -> None:
@@ -423,15 +542,24 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("out")
     p.add_argument("--project", required=True)
     p.add_argument("--force", action="store_true")
-    p = sub.add_parser("verify", help="diff a page against a reference")
-    p.add_argument("--ref", required=True)
-    p.add_argument("--url")
+    p = sub.add_parser("verify", help="diff the app (or any page) against the PSD reference")
+    p.add_argument("design", nargs="?", metavar="DIR",
+                   help="design dir (design/<event>) with --unit: --ref/--manifest/--out, route, popup element and "
+                   "opening clicks come from mapping.json; explicit flags win")
+    p.add_argument("--unit", action="append", help="with DIR: unit to verify (repeatable), or 'all' + summary table")
+    p.add_argument("--ref", help="reference PNG (default with DIR: DIR/<unit>/reference.png)")
+    p.add_argument("--url", help="page URL; with DIR the app root, the unit's route is appended")
+    p.add_argument("--route", help="with DIR: route instead of mapping.json units[...].route (or the parent screen's)")
     p.add_argument("--shot", help="existing screenshot instead of a browser capture")
     p.add_argument("--spec", help="spec.json: text/layer checks for a real page")
-    p.add_argument("--manifest", help="unit manifest.json: text/element checks")
+    p.add_argument("--manifest", help="unit manifest.json: text/element checks (default with DIR: the unit's)")
     p.add_argument("--project", help="with --manifest: compare font families as resolved from the project")
-    p.add_argument("--selector", help="stage element (default #main-body, .stage, else viewport)")
-    p.add_argument("--click", action="append", help="click selector before capture (repeatable)")
+    p.add_argument("--selector", help="stage element (default #main-body, .stage, else viewport; with DIR popups: "
+                   ".ReactModal__Overlay / .swal2-container)")
+    p.add_argument("--click", action="append", help="click selector before capture (repeatable; with DIR replaces "
+                   "the clicks derived from the mapping trigger)")
+    p.add_argument("--isolate", action=argparse.BooleanOptionalAction, default=None,
+                   help="hide the page behind the captured element on black (default with DIR: on for popups)")
     p.add_argument("--wait", type=int, default=800)
     p.add_argument("--animations", choices=["freeze", "keep"], default="freeze")
     p.add_argument("--threshold", type=int, default=40)

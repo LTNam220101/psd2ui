@@ -122,7 +122,7 @@ def _inner_layers(node: dict, depth: int, pad: str, budget: list[int]) -> list[s
         if not c["visible"] or c.get("adjustment") or "x" not in c or budget[0] <= 0:
             continue
         budget[0] -= 1
-        rows.append(f"{pad}- layer #{c['id']} {c['kind']} \"{c['name'][:50]}\" box=[{c['x']}, {c['y']}, {c['w']}, {c['h']}]")
+        rows.append(f"{pad}- layer #{c['id']} {c['kind']} \"{c['name'][:40]}\" [{c['x']}, {c['y']}, {c['w']}, {c['h']}]")
         if depth < 2:
             rows += _inner_layers(c, depth + 1, pad + "  ", budget)
     return rows
@@ -141,19 +141,21 @@ def _unit_brief(out: Path, unit: dict, idx: dict[int, dict]) -> str:
             pad = "  " * depth
             t = n["type"]
             if t == "group":
-                rows.append(f"{pad}- group `{n.get('id', '')}` \"{n['name']}\" box={n['box']}")
+                rows.append(f"{pad}- group {n.get('id', '')} \"{n['name'][:40]}\" {n['box']}")
                 walk(n["children"], depth + 1)
             elif t == "text":
-                rows.append(f"{pad}- text `{n['id']}` \"{n['content'][:80].replace(chr(10), ' / ')}\" box={n['box']}")
+                rows.append(f"{pad}- text {n['id']} \"{n['content'][:60].replace(chr(10), ' / ')}\" {n['box']}")
             elif t in ("image", "svg", "background"):
-                rows.append(f"{pad}- {t} `{n['id']}` layers={n.get('psd')} ({n.get('name', '')[:60]}) box={n.get('box')}")
-                if t == "image":
-                    budget = [40]
+                rows.append(f"{pad}- {t} {n['id']} ({n.get('name', '')[:40]}) {n.get('box')}")
+                if t == "image" and (len(n.get("psd", [])) > 1 or any(idx.get(lid, {}).get("children")
+                                                                       for lid in n.get("psd", []))):
+                    # merged layers / a group cut as one image: its inner layers are the split candidates
+                    budget = [20]
                     for lid in n.get("psd", []):
                         if lid in idx:
                             rows.extend(_inner_layers(idx[lid], 0, pad + "    ", budget))
             elif t == "box":
-                rows.append(f"{pad}- box `{n['id']}` box={n['box']}")
+                rows.append(f"{pad}- box {n['id']} {n['box']}")
     walk(unit["tree"], 0)
     lines += rows
     return "\n".join(lines)
@@ -479,11 +481,14 @@ def prefill(out: Path) -> dict:
     return data
 
 
-def task_text(out: Path, req_path: Path, answer_hint: str, prefilled: bool = False) -> str:
+def task_text(out: Path, req_path: Path, answer_hint: str, prefilled: bool = False, embed: bool = True) -> str:
+    """embed=False (agent mode): the requirement is referenced by path, not pasted (the agent has read it already
+    or reads it once; pasting it doubled MAPPING_TASK.md)."""
     units = load_units(out)
     idx = _spec_index(out)
-    return TASK.format(mapping_path=out / "mapping.json", req_path=req_path,
-                       requirement=req_path.read_text(encoding="utf-8").strip(),
+    req = (req_path.read_text(encoding="utf-8").strip() if embed else
+           f"Read `{req_path}` (only the sections you need: screens/flows, functional requirements, business rules).")
+    return TASK.format(mapping_path=out / "mapping.json", req_path=req_path, requirement=req,
                        units="\n\n".join(_unit_brief(out, u, idx) for u in units), answer_hint=answer_hint,
                        presets=", ".join(f"{k} ({v[0]})" for k, v in motion.PRESETS.items()),
                        defaults=motion.DEFAULTS,
@@ -563,7 +568,7 @@ def run(out: Path, req_path: Path, model: str | None, max_tokens: int, log=print
                 f"{sum(len(v) for v in data['elements'].values())} dynamic text(s)")
         task = out / "MAPPING_TASK.md"
         task.write_text(task_text(out, req_path, f"\nWhen written, run: `psd2ui map {out} --check`\n",
-                                  prefilled="_prefilled" in load(out)), encoding="utf-8")
+                                  prefilled="_prefilled" in load(out), embed=False), encoding="utf-8")
         log(f"map: agent task -> {task}  (correct/complete {mp}, then `psd2ui map {out} --check`)")
         return None
     units = load_units(out)

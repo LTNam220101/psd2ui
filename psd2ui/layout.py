@@ -69,6 +69,9 @@ CSS rules:
   relative to the nearest containing component, not the stage, when inside a group.
 - Match every image box within 1px and every text ink box within 2px. When a draft (round_0.md) exists, keep its
   text positions: they are computed from the font's real metrics, not from the ink box centre.
+- A text with `transform` is rotated/skewed in the PSD: lay it out at `unrotated_box` (as if not rotated), then apply
+  `transform: <css>` with `transform-origin` at `origin` (stage px, relative to the element's box). Keep the draft's
+  values; an animation that uses `transform` goes on a wrapper so it does not replace the rotation.
 - Keep stacking: DOM order and z-index must respect z.
 - BEM class names in kebab-case from the requirement's vocabulary when available, else the element/group names and
   their role (e.g. menu, menu__tab, menu__tab--active, reward-card__icon).
@@ -141,6 +144,10 @@ def llm_elements(nodes: list[dict], font_table: dict, missing: set[str], fields:
                  "css": css, "z": n["z"]}
             if n.get("runs"):
                 e["runs"] = n["runs"]
+            if n.get("transform"):  # rotated/skewed: lay out the unrotated box, turn it around `origin` (stage px)
+                tf = n["transform"]
+                e["transform"] = {"css": n["css"].get("transform"), "unrotated_box": tf.get("box"),
+                                  "origin": tf.get("origin")}
         if e is not None:
             if e["id"] in fields:
                 e["field"] = fields[e["id"]]
