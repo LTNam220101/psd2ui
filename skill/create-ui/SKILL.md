@@ -40,7 +40,8 @@ So the main agent **orchestrates and delegates**; workers start with a fresh, sm
   default/`task` (Opus) worker for these slices; only re-dispatch a slice to it after a `ui-worker` failed it twice,
   and say so in the plan. (Measured: 5 feature workers on Opus cost $25 of a $36.65 run.)
   - Step 2: one mapping worker (corrects the prefilled `mapping.json`, runs `map --check`).
-  - Step 4: one layout worker per unit (or per group of small units).
+  - Step 4: one layout worker per unit, **one per popup** (popups have no draft and are the slowest: five popups
+    in one worker took 18.5 min while the other seven workers finished in ≤ 7.5 min). Small screen states may share.
   - Step 6.4: one **build** worker per page/feature: builds it, runs `tsc`, adds `units[u].open` for its states
     (below), and stops — it does **not** run the verify loop.
   - Step 6.6: one **verify/fix** worker per page or popup group, dispatched fresh after the build workers finish,
@@ -155,6 +156,9 @@ Write a plan and get confirmation before Step 4:
    modes), and the mapping `questions` (design ↔ requirement gaps). Stylised titles that must stay images → `title_`
    layer prefix + re-run `assets`.
 
+Add any missing font files to `public/fonts` + `_fonts.scss` **before** Step 4: the draft places text with the font's
+metrics, so a font added later means regenerating every draft (it happened three times in one run).
+
 ## Step 4 — Layout (generated draft → you refine)
 
 ```bash
@@ -172,7 +176,7 @@ has 0 text issues and a few % pixel mismatch (anti-aliasing). Your job is the st
 **One layout worker per unit** (parallel) writes the improved version to `layout/llm/round_1.md` and checks it:
 
 ```bash
-$P2U layout design/<event> --project . --check --motion --unit <unit>
+$P2U layout design/<event> --project . --check --unit <unit>
 ```
 
 Warped text is already cut as an image and rotated/skewed text carries its CSS `transform` from the draft: keep both.
@@ -180,9 +184,10 @@ Warped text is already cut as an image and rotated/skewed text carries its CSS `
 `FIX.md` is short: counts, only the problems (text: data-psd + dx/dy; image: id, file, class, PSD box → page box),
 then either **Clean** or the next step. To fix, copy `round_<n>.md` to `round_<n+1>.md` and edit only the listed rules
 in place (do not rewrite the file), then `--check` again until it says Clean. Look at `verify_r<n>/compare.png`,
-`regions/*.png` and the motion sheet `motion.png` when a problem is unclear. Popup units (`modal` / `alert`) get no
-draft: write them from TASK.md, which prescribes the exact `<Modal>` / sweetalert DOM skeleton. `--no-motion` only if
-the user wants a static page.
+`regions/*.png` when a problem is unclear. Do not add `--motion` to the loop: motion problems are checked every round;
+`--motion` also records a GIF (+12 s per check, 4.6 s → 16 s) — use it once at the end if the animation must be seen.
+Popup units (`modal` / `alert`) get no draft: write them from TASK.md, which prescribes the exact `<Modal>` /
+sweetalert DOM skeleton. `--no-motion` only if the user wants a static page.
 
 ## Step 5 — React + install
 

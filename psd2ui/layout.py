@@ -326,7 +326,9 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
         else:
             fix += ["", f"Next: copy `{cur}` to `{nxt}`, fix only what is listed above (edit the rules in place, keep "
                     f"everything else), then run `{check_cmd}`. Repeat until it says Clean."]
-        fix += ["", "Add `--motion` to the check to record the animation (motion.gif + motion.png contact sheet)."]
+        if rep["motion"]:
+            fix += ["", "Motion is already checked every round (the list above). Record it (`--motion`: motion.gif + "
+                    "motion.png, +12 s per check) only once, when the unit is Clean and you need to see the animation."]
         (ldir / "FIX.md").write_text("\n".join(fix) + "\n", encoding="utf-8")
         log(f"[{unit}] round {n}: {bad} text / {bad_i} image issue(s), {len(rep['motion'])} animated / {bad_m} "
             f"motion problem(s) -> {'clean' if clean else 'next steps in ' + str(ldir / 'FIX.md')}")
