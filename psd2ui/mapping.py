@@ -17,6 +17,7 @@ Produces <out>/mapping.json:
 }
 - units.<u>.open: exact steps that open a unit in the app, for `verify --unit` when its trigger cannot be resolved
   (story slides = N clicks on next, date-gated popups = a debug hook via js). Written by whoever builds the feature.
+  `js` steps must be idempotent ("go to state X"): verify re-runs them after resizing to each viewport.
 - elements: texts/images whose content comes from data (counters, names, dates, rewards) -> `data-field`
   in the layout and a TODO in React.
 - lists: elements that are instances of one repeated item (missions, rewards, ranking rows) -> built as a

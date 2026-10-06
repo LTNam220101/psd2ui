@@ -410,8 +410,8 @@ def verify_units(a) -> None:
     manifests = {u: json.loads((out / u / "manifest.json").read_text(encoding="utf-8")) for u in names}
     table = fonts.resolve(Path(a.project).expanduser(), None) if a.project else None
     viewports = compare.parse_viewports(a.viewports) if a.viewports else ()
-    rows = []
-    for u in todo:
+
+    def one(u: str) -> dict:
         plan = compare.override(compare.unit_plan(out, u, mp, manifests), ref=a.ref, manifest=a.manifest, out=a.out,
                                 route=a.route, selector=a.selector, clicks=a.click or [], isolate=a.isolate)
         if every and u not in mp.get("units", {}) and plan["route"] is None and not plan["skip"]:
@@ -420,8 +420,7 @@ def verify_units(a) -> None:
         if plan["skip"]:
             log(f"[{u}] skipped: {plan['skip']}; open it with --click '<CSS selector>'"
                 + (f": psd2ui verify {a.design} --unit {u} --url {a.url} --click '<selector>'" if not every else ""))
-            rows.append(compare.summary_row(u, skipped=plan["skip"]))
-            continue
+            return compare.summary_row(u, skipped=plan["skip"])
         clicks = plan["clicks"]
         if plan["opens"] and url and not a.shot:
             clicks, how, problem = compare.resolve_opening(url, tuple(manifests[u]["size"]), plan, a.wait)
@@ -430,12 +429,12 @@ def verify_units(a) -> None:
             if problem:
                 log(f"[{u}] {problem}" + (f"\n  e.g. psd2ui verify {a.design} --unit {u} --url {a.url} "
                                           "--click '<selector>'" if not every else ""))
-                rows.append(compare.summary_row(u, skipped=problem.split("; pass")[0]))
-                continue
+                return compare.summary_row(u, skipped=problem.split("; pass")[0])
         log(f"[{u}] {url or a.shot}" + (f" route {plan['route']}" if plan["route"] else " (no route in mapping.json: "
                                                                                          "--url as is)")
             + (f", element {plan['selector']}" if plan["selector"] else "")
-            + (f", steps {' '.join(compare.step_text(c) for c in clicks)}" if clicks else "") + (", page behind hidden" if plan["isolate"] else ""))
+            + (f", steps {' '.join(compare.step_text(c) for c in clicks)}" if clicks else "")
+            + (", page behind hidden" if plan["isolate"] else ""))
         ref = Path(plan["ref"])
         if a.spec and not a.manifest:
             targets = compare.targets_from_spec(json.loads(Path(a.spec).read_text(encoding="utf-8")), ref)
@@ -451,9 +450,17 @@ def verify_units(a) -> None:
             if len(todo) == 1:
                 raise
             log(f"[{u}] failed: {e}")
-            rows.append(compare.summary_row(u, skipped=f"failed: {str(e).splitlines()[0]}"))
-            continue
-        rows.append(compare.summary_row(u, {**rep, "report": str(Path(plan["out"]) / "report.md")}))
+            return compare.summary_row(u, skipped=f"failed: {str(e).splitlines()[0]}")
+        return compare.summary_row(u, {**rep, "report": str(Path(plan["out"]) / "report.md")})
+
+    # units are independent browser sessions against the dev server: run a few at once (each thread owns its own
+    # Playwright instance)
+    from concurrent.futures import ThreadPoolExecutor
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max(1, min(a.jobs, len(todo)))) as ex:
+        rows = list(ex.map(one, todo))
+    if len(todo) > 1:
+        log(f"verify: {len(todo)} unit(s) in {time.time() - t0:.0f} s ({a.jobs} at a time)")
     if len(todo) > 1:
         table_md = compare.summary_table(rows)
         (out / "verify").mkdir(parents=True, exist_ok=True)
@@ -567,6 +574,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--tol", type=float, default=4.0)
     p.add_argument("--viewports", help="also check these screen sizes: 'default' (1366x768, 2560x1080, 2340x1080, "
                    "1024x768) or a list like 1366x768,2560x1080 (needs --url)")
+    p.add_argument("--jobs", type=int, default=4, help="with --unit all: units verified at the same time (default 4)")
     p.add_argument("--background-fit", action="store_true",
                    help="the event background stays inside the stage: flat bands around it are not an issue")
     p.add_argument("--out")

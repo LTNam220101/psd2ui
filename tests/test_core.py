@@ -786,3 +786,28 @@ def test_isolated_popup_viewports_skip_page_stage_and_background_checks(tmp_path
     assert row["issues"] == [] and row["notes"] == []
     [page] = compare.viewport_check(ref, [], [], ([], []), [dict(cap, isolated=False)], tmp_path, threshold=40, tol=4)
     assert any("does not cover" in i for i in page["issues"])
+
+
+def test_empty_black_reference_area_is_not_counted():
+    import numpy as np
+    from PIL import Image
+    from psd2ui import compare
+    a = np.zeros((100, 200, 3), np.uint8)
+    a[:, 150:] = 200                                   # the unit's own art on a quarter of the stage
+    m = compare.empty_mask(Image.fromarray(a))
+    assert m is not None and abs(m.mean() - 0.75) < 1e-6
+    assert compare.empty_mask(Image.new("RGB", (200, 100), "white")) is None
+
+
+def test_viewport_rows_list_only_problems_that_size_adds(tmp_path):
+    from PIL import Image
+    from psd2ui import compare
+    ref = Image.new("RGB", (1920, 1080), "white")
+    regions = [{"id": "a", "name": "a", "box": [10, 10, 50, 50], "file": "a.png"},
+               {"id": "b", "name": "b", "box": [100, 10, 50, 50], "file": "b.png"}]
+    base_images = compare.image_check(regions, [{"file": "a.png", "cls": "x", "x": 10, "y": 10, "w": 50, "h": 50}])
+    cap = {"viewport": (1366, 768), "rect": [0, 0, 1366, 768.375], "scroll": [1366, 768], "full": ref,
+           "stage": ref, "texts": [], "isolated": False,
+           "images": [{"file": "a.png", "cls": "x", "x": 30 * 0.7115, "y": 10 * 0.7115, "w": 50 * 0.7115, "h": 50 * 0.7115}]}
+    [row] = compare.viewport_check(ref, [], base_images, ([], regions), [cap], tmp_path, threshold=40, tol=4)
+    assert [r["id"] for r in row["images"]] == ["a"]   # b was already missing at 1920x1080: not repeated

@@ -246,9 +246,11 @@ def step_text(st) -> str:
 
 
 def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait: int, freeze: bool,
-            isolate: bool = False):
+            isolate: bool = False, viewports=()):
     """isolate: hide everything but the captured element's top-level ancestor on a black page (popup references are
-    the popup alone on black; the app shows it over the page)."""
+    the popup alone on black; the app shows it over the page). viewports: after the reference size, the same page
+    (already opened, frozen) is resized to each size — px2res re-evaluates its media queries on resize, so one load
+    serves every size (a fresh load + opening steps per size took ~4.6 s each)."""
     from playwright.sync_api import sync_playwright
 
     from . import motion
@@ -282,6 +284,8 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
             png = page.locator(sel).first.screenshot(animations=anim) if sel else page.screenshot(animations=anim)
             texts = page.evaluate(TEXTS_JS, sel)
             images = page.evaluate(IMAGES_JS, sel)
+        js_steps = [st for st in clicks or [] if isinstance(st, dict) and "js" in st]
+        caps = [_viewport_cap(page, vw, vh, sel, isolate, size, anim, js_steps, freeze) for vw, vh in viewports]
         broken = page.evaluate("() => [...document.images].filter(i => i.src && i.complete && !i.naturalWidth).map(i => i.src)")
         broken += page.evaluate("""() => performance.getEntriesByType('resource')
             .filter(e => e.initiatorType === 'css' && e.responseStatus >= 400).map(e => e.name)""")
@@ -295,7 +299,7 @@ def capture(url: str, size: tuple[int, int], selector: str | None, clicks, wait:
         notes.append("fonts failed to load: " + ", ".join(sorted(set(failed_fonts))))
     if sel:
         notes.append(f"captured element {sel}")
-    return shot, texts, images, notes, anims
+    return shot, texts, images, notes, anims, caps
 
 
 DEFAULT_VIEWPORTS = [(1366, 768), (2560, 1080), (2340, 1080), (1024, 768)]  # laptop, 21:9, phone landscape, 4:3
@@ -314,44 +318,33 @@ def parse_viewports(spec: str) -> list[tuple[int, int]]:
     return out
 
 
-def capture_viewports(url: str, viewports, selector: str | None, clicks, wait: int, freeze: bool,
-                      isolate: bool = False, stage_size: tuple[int, int] = (1920, 1080)) -> list[dict]:
-    """The page loaded fresh at each viewport (px2res switches vh/vw by media query): stage screenshot, the whole
-    viewport (for the bands around the stage), DOM texts/images, the stage rect and the scroll size."""
-    from playwright.sync_api import sync_playwright
-
-    out = []
-    with sync_playwright() as p:
-        browser = _launch(p)
-        for vw, vh in viewports:
-            page = browser.new_page(viewport={"width": vw, "height": vh}, device_scale_factor=1)
-            _load(page, url)
-            run_steps(page, clicks)
-            page.wait_for_timeout(wait)
-            if freeze:
-                page.evaluate(FREEZE_JS)
-                page.wait_for_timeout(100)
-            sel = selector or next((c for c in ("#main-body", ".stage") if page.query_selector(c)), None)
-            anim = "disabled" if freeze else "allow"
-            if isolate and sel:
-                page.evaluate(ISOLATE_JS, sel)
-            scroll = page.evaluate("() => { const e = document.scrollingElement || document.documentElement;"
-                                   " return [e.scrollWidth, e.scrollHeight]; }")
-            full = Image.open(io.BytesIO(page.screenshot(animations=anim))).convert("RGB")
-            if isolate and sel:  # a popup is centred on the screen, not on the page stage
-                rect, texts, images = _popup_capture(page, sel, (vw, vh), stage_size)
-                stage = full.crop(tuple(round(v) for v in (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])))
-            else:
-                rect = page.evaluate("(s) => { const r = (s && document.querySelector(s) || document.body)"
-                                     ".getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }", sel)
-                stage = (Image.open(io.BytesIO(page.locator(sel).first.screenshot(animations=anim))).convert("RGB")
-                         if sel else full)
-                texts, images = page.evaluate(TEXTS_JS, sel), page.evaluate(IMAGES_JS, sel)
-            out.append({"viewport": (vw, vh), "selector": sel, "rect": rect, "scroll": scroll, "full": full,
-                        "stage": stage, "texts": texts, "images": images, "isolated": bool(isolate and sel)})
-            page.close()
-        browser.close()
-    return out
+def _viewport_cap(page, vw: int, vh: int, sel: str | None, isolate: bool, stage_size: tuple[int, int],
+                  anim: str, js_steps=(), freeze: bool = True) -> dict:
+    """Resize the opened page and measure it: stage image, whole screen (bands around the stage), DOM texts/images,
+    stage rect, scroll size. `js` opening steps are re-run after the resize (they set a state — a scroll position in
+    px, a slide — and must be idempotent); click steps are not (clicking 'next' again would move on)."""
+    page.set_viewport_size({"width": vw, "height": vh})
+    page.wait_for_timeout(250)
+    if js_steps:
+        run_steps(page, js_steps)
+        page.wait_for_timeout(500)
+        if freeze:
+            page.evaluate(FREEZE_JS)
+    scroll = page.evaluate("() => { const e = document.scrollingElement || document.documentElement;"
+                           " return [e.scrollWidth, e.scrollHeight]; }")
+    full = Image.open(io.BytesIO(page.screenshot(animations=anim))).convert("RGB")
+    if isolate and sel:  # a popup is centred on the screen, not on the page stage
+        rect, texts, images = _popup_capture(page, sel, (vw, vh), stage_size)
+    else:
+        rect = page.evaluate("(s) => { const r = (s && document.querySelector(s) || document.body)"
+                             ".getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }", sel)
+        texts, images = page.evaluate(TEXTS_JS, sel), page.evaluate(IMAGES_JS, sel)
+    x, y, w, h = rect
+    inside = x >= -0.5 and y >= -0.5 and x + w <= vw + 0.5 and y + h <= vh + 0.5
+    stage = (full.crop(tuple(round(v) for v in (x, y, x + w, y + h))) if inside or (isolate and sel) else
+             Image.open(io.BytesIO(page.locator(sel).first.screenshot(animations=anim))).convert("RGB"))
+    return {"viewport": (vw, vh), "selector": sel, "rect": rect, "scroll": scroll, "full": full, "stage": stage,
+            "texts": texts, "images": images, "isolated": bool(isolate and sel)}
 
 
 def popup_frame(vw: float, vh: float, w: int, h: int) -> list[float]:
@@ -391,6 +384,15 @@ def _scaled(entries: list[dict], s: float) -> list[dict]:
     return out
 
 
+def empty_mask(ref: Image.Image, min_pct: float = 5.0):
+    """Pure-black pixels of a reference when they cover >= min_pct of it, else None. Hidden-group units (slides,
+    tabs, states) are rendered alone on black; in the app the page and event background fill those areas, so
+    counting them made every such unit look 40-60% wrong. Misplaced elements are still caught by the image/text
+    checks."""
+    m = np.asarray(ref.convert("RGB")).max(axis=2) == 0
+    return m if m.mean() * 100 >= min_pct else None
+
+
 def bands_flat(full: Image.Image, rect) -> str | None:
     """Colour (#rrggbb) when the screen area around the stage is one flat colour (event background not covering
     the viewport), else None. Bands thinner than 4px are rounding, not letterbox."""
@@ -409,7 +411,7 @@ def bands_flat(full: Image.Image, rect) -> str | None:
 
 def viewport_check(ref: Image.Image, base_texts: list[dict], base_images: list[dict], targets, caps: list[dict],
                    out: Path, *,
-                   threshold: int, tol: float, cover: bool = True) -> list[dict]:
+                   threshold: int, tol: float, cover: bool = True, empty=None) -> list[dict]:
     """Per viewport: stage scale, pixel mismatch vs the PSD, text/image checks in stage px, texts that wrap
     differently than at 1920x1080, page scrolling, stage cut off, and the bands around the stage."""
     t_texts, t_regions = targets if targets else ([], [])
@@ -424,6 +426,8 @@ def viewport_check(ref: Image.Image, base_texts: list[dict], base_images: list[d
         d.mkdir(parents=True, exist_ok=True)
         shot = c["stage"].resize(ref.size, Image.LANCZOS) if c["stage"].size != ref.size else c["stage"]
         mism = np.abs(np.asarray(ref).astype(np.int16) - np.asarray(shot).astype(np.int16)).max(axis=2) > threshold
+        keep = ~empty if empty is not None and not c.get("isolated") else np.ones(mism.shape, bool)
+        mism &= keep
         half = (ref.width // 2, ref.height // 2)
         comp = Image.new("RGB", (half[0], half[1] * 2), "black")
         comp.paste(ref.resize(half, Image.LANCZOS), (0, 0))
@@ -444,7 +448,10 @@ def viewport_check(ref: Image.Image, base_texts: list[dict], base_images: list[d
                                                 + (": the event background does not cover the screen" if cover
                                                    else " (background fit)"))
         texts = text_check(t_texts, _scaled(c["texts"], s), tol) if t_texts else []
-        images = image_check(t_regions, _scaled(c["images"], s)) if t_regions else []
+        regs = t_regions
+        if iso:  # a full-stage dim/backdrop layer of a popup legitimately covers the whole screen
+            regs = [r for r in t_regions if not (r["box"][2] >= 0.98 * ref.width and r["box"][3] >= 0.98 * ref.height)]
+        images = image_check(regs, _scaled(c["images"], s)) if regs else []
         wraps = [t for t in texts if t.get("dom_h") and base_h.get(t["psd"])
                  and abs(t["dom_h"] - base_h[t["psd"]]) > 0.5 * t["psd_size"]]
         for t in wraps:
@@ -458,9 +465,13 @@ def viewport_check(ref: Image.Image, base_texts: list[dict], base_images: list[d
         for r in images:
             if r["issues"] and r["id"] in base_ok_i:
                 r["issues"].append(hint)
-        rows.append({"viewport": tag, "scale": round(s, 3), "mismatch_pct": round(float(mism.mean() * 100), 2),
-                     "issues": issues, "notes": notes, "texts": [t for t in texts if t["issues"]],
-                     "images": [r for r in images if r["issues"]], "n_texts": len(texts), "n_images": len(images)})
+        wrap_ids = {t["psd"] for t in wraps}
+        rows.append({"viewport": tag, "scale": round(s, 3), "mismatch_pct": round(float(mism[keep].mean() * 100), 2),
+                     "issues": issues, "notes": notes,
+                     # only problems this size adds: rows already failing at 1920x1080 are in the main tables
+                     "texts": [t for t in texts if t["issues"] and (t["psd"] in base_ok or t["psd"] in wrap_ids)],
+                     "images": [r for r in images if r["issues"] and r["id"] in base_ok_i],
+                     "n_texts": len(texts), "n_images": len(images)})
     return rows
 
 
@@ -677,10 +688,12 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
     dom: list[dict] = []
     dom_images: list[dict] = []
     anims: list[dict] = []
+    caps: list[dict] = []
     if shot_path:
         shot = Image.open(shot_path).convert("RGB")
     else:
-        shot, dom, dom_images, notes, anims = capture(url, ref.size, selector, clicks, wait, freeze, isolate)
+        shot, dom, dom_images, notes, anims, caps = capture(url, ref.size, selector, clicks, wait, freeze, isolate,
+                                                             viewports)
     if shot.size != ref.size:
         notes.append(f"page capture is {shot.size[0]}x{shot.size[1]}, reference {ref.size[0]}x{ref.size[1]}: "
                      "resized for diffing; check the stage size")
@@ -689,8 +702,13 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
 
     a = np.asarray(ref).astype(np.int16)
     b = np.asarray(shot).astype(np.int16)
+    empty = empty_mask(ref) if not isolate else None
     mism = np.abs(a - b).max(axis=2) > threshold
-    overall = float(mism.mean() * 100)
+    if empty is not None:
+        mism &= ~empty
+        notes.append(f"{empty.mean() * 100:.0f}% of the reference is empty (unit drawn without a backdrop, pure "
+                     "black): not counted — the app shows the page/event background there")
+    overall = float(mism[~empty].mean() * 100) if empty is not None else float(mism.mean() * 100)
 
     base = (np.asarray(ref.convert("L")).astype(np.float32) * 0.35).astype(np.uint8)
     heat = np.stack([base, base, base], axis=2)
@@ -731,9 +749,9 @@ def run(ref_path: Path, out: Path, *, url: str | None = None, shot_path: Path | 
             images = image_check(t_regions, dom_images)
 
     vps = []
-    if viewports and url:
-        caps = capture_viewports(url, viewports, selector, clicks, wait, freeze, isolate, ref.size)
-        vps = viewport_check(ref, texts, images, targets, caps, out, threshold=threshold, tol=tol, cover=cover)
+    if viewports and url and not shot_path:
+        vps = viewport_check(ref, texts, images, targets, caps, out, threshold=threshold, tol=tol, cover=cover,
+                             empty=empty)
 
     bad = [t for t in texts if t["issues"]]
     lines = [f"# UI compare — {ref_path}", "",
