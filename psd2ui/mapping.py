@@ -192,7 +192,9 @@ PREFILLED_TASK = """
 `{mapping_path}` already exists, prefilled with deterministic guesses from the layer trees (key `_prefilled`; every
 guess has a "note" saying why). Edit it in place instead of writing from scratch: open the reference images, correct
 and complete every entry with the requirement (requirement_screen, triggers, data fields, split, questions; remove
-wrong lists/elements, add the missing ones), then delete the `_prefilled` key.
+wrong lists/elements, add the missing ones). "split" already lists candidates (item icons, badges, data texts baked
+into bigger images): keep the dynamic/interactive ones, remove decoration, add what is missing — every split is
+decided now so `assets` re-cuts once. Then delete the `_prefilled` key.
 """
 _GENERIC = re.compile(r"text|txt|content|state|items?|g\d+|[a-z]")
 _HEADER = re.compile(r"\b(menu|header|nav|navbar|navigation|topbar)\b")
@@ -486,7 +488,55 @@ def prefill(out: Path) -> dict:
                                       "note": "default: repeated list items enter with a 0.06 s stagger"}
             data["lists"][name] = lists
             data["animations"][name] = anims
+    pops = {n for n, e in data["units"].items() if e["role"] in ("modal", "alert")}  # built by hand by default
+    data["split"] = _split_guesses([u for u in units if u["unit"] not in pops], _spec_index(out))
     return data
+
+
+_ITEM = re.compile(r"(?i)\b(badge|icon|avatar|reward|item|qua|gift|rank|check|coin|gem|ticket|player)\b|^\d{5,}$")
+
+
+def _split_guesses(units: list[dict], idx: dict[int, dict], limit: int = 60) -> list[dict]:
+    """Layers merged into a bigger image that look dynamic: data-like texts (365, 10.000 trận) and item-like pieces
+    (smart objects / pixel layers named like a reward/badge/icon/player or by an item id), at most a quarter of their
+    image. Proposed so the one re-cut happens right after mapping; the mapper removes
+    the wrong ones."""
+    merged = []  # (image node, inner spec layers)
+    for u in units:
+        for n, _anc in _walk(u["tree"]):
+            if n["type"] != "image" or not n.get("psd"):
+                continue
+            inner = []
+
+            def walk(layer, top):
+                if not layer.get("visible", True) or layer.get("adjustment"):
+                    return
+                if not top:
+                    inner.append(layer)
+                for c in layer.get("children", []):
+                    walk(c, False)
+            roots = [idx[i] for i in n["psd"] if i in idx]
+            for r in roots:
+                walk(r, len(roots) == 1)
+            merged.append((n, inner))
+    out, taken = [], set()
+    for n, inner in merged:
+        area = n["box"][2] * n["box"][3] or 1
+        for l in inner:
+            if l["id"] in taken or "w" not in l or l["w"] * l["h"] > 0.25 * area:
+                continue
+            text = (l.get("text") or {}).get("content", "")
+            why = None
+            if l.get("kind") == "text" and _dynamic(text):
+                why = f"data-like text {text[:20]!r} baked into {n['id']}"
+            elif l.get("kind") in ("smartobject", "pixel") and _ITEM.search(re.sub(r"[_\W]+", " ", l["name"]).strip()):
+                why = f"item-like piece {l['name'][:30]!r} inside {n['id']}"
+            if why:
+                taken.add(l["id"])
+                base = P.slugify(text if l.get("kind") == "text" else l["name"])
+                out.append({"id": l["id"], "name": "item" if base.isdigit() or base == "layer" else base,
+                            "note": f"guess: {why}"})
+    return out[:limit]
 
 
 def task_text(out: Path, req_path: Path, answer_hint: str, prefilled: bool = False, embed: bool = True) -> str:

@@ -161,15 +161,67 @@ def cmd_layout(a) -> list[dict | None]:
     req_text = req.read_text(encoding="utf-8") if req else None
     mode = "check" if a.check else ("api" if a.model else "agent")
     project = Path(a.project).expanduser() if getattr(a, "project", None) else None
-    res = [layout.run_unit(out, u, mode, table, model=a.model, refine=a.refine, max_tokens=a.max_tokens,
-                           requirement=req_text, with_motion=not a.no_motion,
-                           record=getattr(a, "motion", False), project=project,
-                           draft=not getattr(a, "no_draft", False), log=log)
-           for u in build_units(out, a.unit, M.load(out))]
-    if mode == "agent":
+
+    def one(u: str, m: str = mode):
+        r = layout.run_unit(out, u, m, table, model=a.model, refine=a.refine, max_tokens=a.max_tokens,
+                            requirement=req_text, with_motion=not a.no_motion,
+                            record=getattr(a, "motion", False), project=project,
+                            draft=not getattr(a, "no_draft", False), log=log)
+        if r is None and m == "agent" and getattr(a, "check_existing", False) \
+                and any((out / u / "layout" / "llm").glob("round_*.md")):
+            r = one(u, "check")  # build: units that already have rounds are re-checked, not re-drafted
+        return r
+
+    units = build_units(out, a.unit, M.load(out))
+    if mode == "api":
+        return [one(u) for u in units]
+    # drafts and checks are independent per unit (each its own browser): run a few at once
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, min(getattr(a, "jobs", 4), len(units)))) as ex:
+        res = list(ex.map(one, units))
+    if mode == "agent" and not getattr(a, "check_existing", False):
         log("next: for each unit write layout/llm/round_0.md from its TASK.md, then "
             f"`psd2ui layout {out} --check --unit <unit>`")
     return res
+
+
+def generate_css(project: Path) -> None:
+    """The project's `generate-css` script (Base.module.scss from public/images), with its own package manager."""
+    import subprocess
+    scripts = json.loads((project / "package.json").read_text(encoding="utf-8")).get("scripts", {})
+    if "generate-css" not in scripts:
+        log("no generate-css script in package.json: skipped")
+        return
+    pm = next((m for f, m in (("bun.lockb", "bun"), ("bun.lock", "bun"), ("pnpm-lock.yaml", "pnpm"),
+                                ("yarn.lock", "yarn")) if (project / f).exists()), "npm")
+    r = subprocess.run([pm, "run", "generate-css"], cwd=project, capture_output=True, text=True)
+    log(f"{pm} run generate-css: " + ("ok" if r.returncode == 0 else f"failed\n{(r.stdout + r.stderr)[-800:]}"))
+
+
+def cmd_build(a) -> None:
+    """One step from the mapped design to the project: drafts (generated + checked, page units only), React pages,
+    shared header and background, install, generate-css. Then a summary of what is left to wire."""
+    out, project = Path(a.out), Path(a.project).expanduser()
+    t0 = time.time()
+    a.check, a.model, a.refine, a.max_tokens, a.unit, a.check_existing = False, None, 1, 16000, None, True
+    res = [r for r in cmd_layout(a) if r]
+    bad = [r["unit"] for r in res if any(t["issues"] for t in r["report"]["texts"])
+           or any(i["issues"] for i in r["report"].get("images", []))]
+    a.name = None
+    cmd_react(a)
+    a.force, a.quiet_next = False, True
+    cmd_install(a)
+    generate_css(project)
+    mp = M.load(out)
+    routes: dict[str, list[str]] = {}
+    for u, e in mp.get("units", {}).items():
+        r = e.get("route") or (e.get("open") or {}).get("route")
+        if r and not popup.info(u, mp):
+            routes.setdefault(r, []).append(e.get("component") or u)
+    log(f"build: {len(res)} unit(s) drafted+checked, React pages installed in {time.time() - t0:.0f} s"
+        + (f"; not clean (see <unit>/layout/FIX.md): {', '.join(bad)}" if bad else "; all clean"))
+    log("next: routes in src/App.tsx — " + "; ".join(f"{r}: {', '.join(c)}" for r, c in sorted(routes.items()))
+        + f" — merge {out}/react/layout/Header.tsx into src/layouts/Header.tsx, then one feature worker per route")
 
 
 def cmd_react(a) -> list[Path]:
@@ -377,8 +429,9 @@ def cmd_install(a) -> None:
         log(f"alert {f.stem}: paste the call from {f} where it is triggered")
     if skipped:
         log(f"kept existing (use --force to overwrite): {', '.join(skipped)}")
-    log("next: add page routes in src/App.tsx, run `bun run generate-css`, then "
-        "`psd2ui verify --ref <out>/<unit>/reference.png --url http://localhost:5173/<route> --spec <out>/spec.json`")
+    if not getattr(a, "quiet_next", False):
+        log("next: add page routes in src/App.tsx, run `generate-css`, then "
+            f"`psd2ui verify {out} --unit all --url http://localhost:5173 --project {project}`")
 
 
 def cmd_bench(a) -> None:
@@ -575,6 +628,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--check", action="store_true", help="agent mode: verify the latest answer, write FIX.md")
     p.add_argument("--motion", action="store_true", help="with --check: record motion.gif + motion.png contact sheet")
     p.add_argument("--unit", action="append", help="only these units (repeatable)")
+    p.add_argument("--jobs", type=int, default=4, help="units drafted/checked at the same time (default 4)")
+    p = sub.add_parser("build", help="mapped design -> project: drafts + react + install + generate-css")
+    p.add_argument("out")
+    layout_args(p)
+    p.add_argument("--jobs", type=int, default=4, help="units drafted/checked at the same time (default 4)")
     p = sub.add_parser("react", help="layout -> React TSX + SCSS module (px2res)")
     p.add_argument("out")
     p.add_argument("--unit", action="append")
@@ -638,6 +696,10 @@ def main(argv: list[str] | None = None) -> None:
             cmd_layout(a)
         elif a.cmd == "react":
             cmd_react(a)
+        elif a.cmd == "build":
+            if not a.project:
+                sys.exit("build needs --project (the React project)")
+            cmd_build(a)
         elif a.cmd == "install":
             cmd_install(a)
         elif a.cmd == "verify":

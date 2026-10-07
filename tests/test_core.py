@@ -824,3 +824,18 @@ def test_manual_popups_are_left_out_of_the_build_unless_named(tmp_path):
     assert cli.build_units(tmp_path, None, mp) == ["s", "tab"]          # the popup and the tab inside it
     assert cli.build_units(tmp_path, ["pop"], mp) == ["pop"]             # named explicitly: built
     assert cli.build_units(tmp_path, None, {**mp, "popups": "build"}) == ["pop", "pop_tab", "s", "tab"]
+
+
+def test_split_guesses_pick_item_pieces_and_data_texts_inside_merged_images():
+    from psd2ui import mapping as M
+    idx = {1: {"id": 1, "name": "card", "kind": "group", "visible": True, "x": 0, "y": 0, "w": 400, "h": 400,
+               "children": [
+                   {"id": 2, "name": "925000021", "kind": "smartobject", "visible": True, "x": 10, "y": 10, "w": 80, "h": 80},
+                   {"id": 3, "name": "h2h_badge_5_0", "kind": "smartobject", "visible": True, "x": 100, "y": 10, "w": 70, "h": 70},
+                   {"id": 4, "name": "365", "kind": "text", "visible": True, "x": 10, "y": 200, "w": 90, "h": 40,
+                    "text": {"content": "365"}},
+                   {"id": 5, "name": "frame", "kind": "shape", "visible": True, "x": 0, "y": 0, "w": 400, "h": 400},
+                   {"id": 6, "name": "gift icon", "kind": "smartobject", "visible": False, "x": 0, "y": 0, "w": 9, "h": 9}]}}
+    units = [{"unit": "u", "tree": [{"type": "image", "id": "card", "psd": [1], "box": [0, 0, 400, 400]}]}]
+    got = {x["id"]: x["name"] for x in M._split_guesses(units, idx)}
+    assert got == {2: "item", 3: "h2h_badge_5_0", 4: "item"}   # the frame and the hidden layer stay merged

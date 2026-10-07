@@ -55,8 +55,10 @@ psd2ui assets  DESIGN.psd --out design/event --prefix event_ [--format webp]
 psd2ui map     design/event                 # -> MAPPING_TASK.md; agent writes design/event/mapping.json
 psd2ui map     design/event --check         # validate; if it lists split layers:
 psd2ui assets  DESIGN.psd --out design/event --prefix event_   # re-cut with the split
+psd2ui build  design/event --project .      # drafts (checked) + react + install + generate-css, ~20 s
+# the same, step by step:
 psd2ui layout  design/event --project .     # -> TASK.md + generated draft round_0.md, already checked -> FIX.md
-psd2ui layout  design/event --project . --check [--unit NAME]  # agent improves into round_1.md…, re-check
+psd2ui layout  design/event --project . --check [--unit NAME]  # re-check an edited round
 psd2ui react   design/event                 # component names from mapping.json (or --name unit=Name)
 psd2ui install design/event --project . [--force]   # re-run after a re-cut: updates the images it installed
 psd2ui verify  design/event --unit all --url http://localhost:5173 --project . [--viewports default]
@@ -223,7 +225,19 @@ with false "background does not cover" problems to 0/4. `--unit all` without vie
 place, never touches images the project already had or that were edited since (unless `--force`), and removes images
 it installed that the cut no longer produces — unless something in `src/` still references them (then it says so).
 
+## Build in one step
+
+`psd2ui build DIR --project .` runs, for every page unit (popups skipped with `"popups": "manual"`): the draft +
+check (4 units at a time, `--jobs`), React conversion (pages, shared header, event background), install (pages,
+images — updating the ones it installed — header styles, background block) and the project's `generate-css` with its
+package manager. Units that already have a round are re-checked, not re-drafted. It ends with the routes to wire and
+the units that are not clean. Birthday event, 16 page units: 21 s.
+
 ## Prefilled mapping
+
+The prefill also proposes `split` candidates: layers inside a merged image that look dynamic — data-like texts and
+pieces named like an item/badge/icon/player or by an item id (e.g. `925000021`), at most a quarter of their image.
+On the birthday PSD: 20 proposals, 19 of them chosen by the mapping agent in a real run (it chose 65 in total).
 
 `psd2ui map DIR` (agent mode) writes `mapping.json` prefilled with deterministic guesses when it does not exist yet
 (never overwritten): component names, roles (main screen `/`; hidden groups → `modal` / `alert` when they are one
