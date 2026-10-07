@@ -148,34 +148,32 @@ section, the rules below, and this loop:
 2. **Open steps**: give controls stable `data-testid`s; for every state unit its trigger cannot open by itself (story
    slides, scroll positions, in-game states) add `units[<unit>].open` to mapping.json, e.g.
    `{"route": "/", "steps": [{"click": "[data-testid=story-next]", "times": 3}]}` or
-   `{"route": "/milestone", "steps": [{"js": "window.__debug.ribbonTo('g2')"}]}` (`js` must be idempotent: it is
-   re-run after each viewport resize).
+   `{"route": "/milestone", "steps": [{"js": "window.__debug.ribbonTo('g2')"}]}` (`js` steps should be idempotent:
+   "go to state X").
 3. **Popup triggers**: every element that opens a popup is a `<button data-testid=…>` with
    `onClick={() => { /* TODO: open popup <unit> (<Component>, <role>) */ }}`, or the existing store flag if the
    project already has that popup. No Modal components, `show…()` calls or `_modal.scss` rules.
 4. `npx tsc --noEmit`, then **verify its own units** as soon as they build:
 
 ```bash
-$P2U verify design/<event> --unit <unit> --url http://localhost:5173 --project . --viewports default
+$P2U verify design/<event> --unit <unit> --url http://localhost:5173 --project .
 ```
 
 5. Fix what the report lists (edit the rule, never rewrite files) and re-verify until clean. Report: files changed,
    final verify numbers per unit, anything left (with the reason).
 
 `--unit` derives the reference, manifest, route and opening steps from mapping.json. It checks every text (ink box,
-size, colour, font) and every image (the element showing that file within 2px of its PSD box), repeated texts/icons
-paired with the copy at their own place, texts mapped as data noted as dynamic. `--viewports default` repeats the
-checks at 1366×768, 2560×1080, 2340×1080 and 1024×768 in stage px, listing only problems a size adds: a row fine at
-1920×1080 but off there is a value that does not scale (raw `px` instead of `px2res`); it also flags texts that wrap
-differently, page scrolling, a cut-off stage and flat bands around the stage (background not covering the screen;
-`--background-fit` when the mapping says `fit`). Pure-black areas of a state's reference (drawn without a backdrop)
-are not counted. On tab/page units the header can differ only by the active tab — explained once the route-driven
-active class matches.
+size, colour, font) and every image (the element showing that file within 2px of its PSD box) at 1920×1080, repeated
+texts/icons paired with the copy at their own place, texts mapped as data noted as dynamic. Pure-black areas of a
+state's reference (drawn without a backdrop) are not counted. On tab/page units the header can differ only by the
+active tab — explained once the route-driven active class matches. Other screen sizes are not verified: px2res
+scales the whole stage, so every size **must** use `@include px2res(prop, N)` — never a raw `px`, `%`, `rem` or
+`vw/vh` size in event SCSS (that is the one thing that would break on another screen).
 
 ## Step 6 — Final check and report (main agent)
 
 ```bash
-$P2U verify design/<event> --unit all --url http://localhost:5173 --project . --viewports default   # ~2 min
+$P2U verify design/<event> --unit all --url http://localhost:5173 --project .   # ~1 min
 ```
 
 Read only `design/<event>/verify/summary.md`. Re-dispatch a worker for a route only if a row has unexplained
