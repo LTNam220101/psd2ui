@@ -3,8 +3,8 @@ name: create-ui
 description: >-
   Use when given a PSD design (or design assets) and asked to build a new UI feature, screen or event site in this
   React project. Runs the psd2ui pipeline: exact Photoshop asset export, PSD layer/text spec, REQUIREMENT.md ↔ design
-  mapping, a generated and pre-checked Flexbox/Grid layout that you refine, React + SCSS (px2res), project Modal /
-  showSuccess / showError / showConfirm popups, verified against the PSD render. Hardcoded text, no API integration yet.
+  mapping, a generated and pre-checked Flexbox/Grid layout that you refine, React + SCSS (px2res), verified against the
+  PSD render. Popups (Modal / sweetalert) are out of scope: the team builds them by hand. Hardcoded text, no API yet.
 ---
 
 # create-ui
@@ -40,11 +40,10 @@ So the main agent **orchestrates and delegates**; workers start with a fresh, sm
   default/`task` (Opus) worker for these slices; only re-dispatch a slice to it after a `ui-worker` failed it twice,
   and say so in the plan. (Measured: 5 feature workers on Opus cost $25 of a $36.65 run.)
   - Step 2: one mapping worker (corrects the prefilled `mapping.json`, runs `map --check`).
-  - Step 4: one layout worker per unit, **one per popup** (popups have no draft and are the slowest: five popups
-    in one worker took 18.5 min while the other seven workers finished in ≤ 7.5 min). Small screen states may share.
+  - Step 4: one layout worker per page unit (small screen states may share). No popup units: they are built by hand.
   - Step 6.4: one **build** worker per page/feature: builds it, runs `tsc`, adds `units[u].open` for its states
     (below), and stops — it does **not** run the verify loop.
-  - Step 6.6: one **verify/fix** worker per page or popup group, dispatched fresh after the build workers finish,
+  - Step 6.6: one **verify/fix** worker per page (or group of small states), dispatched fresh after the build workers finish,
     with only the `verify --unit` commands of its units and the files it may edit.
   - Give each worker the full slice: files it owns, the exact check command, the acceptance ("Clean" /
     verify table with no unexplained issue), the project rules below. Workers report numbers, not prose.
@@ -122,10 +121,11 @@ in-page state guessed as `tab`, carousels drawn in perspective not detected as `
 to `success`. The fields:
 - `units`: component names, route, `role`:
   - `screen` / `tab` / `page` → a page component;
-  - `modal` (content popup: rules, history, missions, reward lists) → the project's `<Modal>`, component `Modal<Name>`;
-  - `alert` + `alert_type` success|error|confirm (claim success, error, login required, confirm) →
-    `showSuccess` / `showError` / `showConfirm`;
-  - `trigger` for popups/tabs (what opens them).
+  - `modal` (content popup: rules, history, missions, reward lists) / `alert` + `alert_type` success|error|confirm
+    (claim success, error, login required, confirm): **only to mark them** — popups are built by hand by the team,
+    and with `"popups": "manual"` (the default, keep it) layout, react and `verify --unit all` skip these units and
+    every state drawn inside them;
+  - `trigger` for popups/tabs (what opens them): the page element that opens a popup still gets built (Step 6.4).
 - `elements` (`field`): content that comes from data (user name, counters, dates, rewards, progress, statuses).
 - `lists`: instances of one repeated item (missions, rewards, ranking rows, story slides, milestone nodes).
 - `split`: dynamic/interactive things merged into a bigger artwork (the task lists the inner layer ids), plus
@@ -149,7 +149,8 @@ Write a plan and get confirmation before Step 4:
 1. **Routes & site structure** — does the event replace `/` (and which obsolete code goes), every route/tab
    (e.g. `/` Story, `/challenge`, `/milestone`, `/game`).
 2. **Shared layout** — persistent header (logo, nav tabs, user info, rules/history buttons), the global event
-   background (goes on the root: `#main-body` / `body` in `_base.scss`), modals and alerts from the mapping.
+   background (goes on the root: `#main-body` / `body` in `_base.scss`), and the list of popups (built by hand: only
+   their opening buttons are in scope).
 3. **Per page** — components under `src/components/feature/<Feature>/`, interaction mechanics (Story, continuous ribbon,
    drag-to-scroll, spins), dynamic fields and lists, motion plan.
 4. **From the pipeline** — per unit: images / HTML texts / CSS boxes / SVGs, missing fonts, manifest warnings (blend
@@ -186,8 +187,7 @@ then either **Clean** or the next step. To fix, copy `round_<n>.md` to `round_<n
 in place (do not rewrite the file), then `--check` again until it says Clean. Look at `verify_r<n>/compare.png`,
 `regions/*.png` when a problem is unclear. Do not add `--motion` to the loop: motion problems are checked every round;
 `--motion` also records a GIF (+12 s per check, 4.6 s → 16 s) — use it once at the end if the animation must be seen.
-Popup units (`modal` / `alert`) get no draft: write them from TASK.md, which prescribes the exact `<Modal>` /
-sweetalert DOM skeleton. `--no-motion` only if the user wants a static page.
+Popup units are skipped (built by hand). `--no-motion` only if the user wants a static page.
 
 ## Step 5 — React + install
 
@@ -206,9 +206,7 @@ npm run generate-css                      # or: bun run generate-css / node tool
   screens show no grey bands. `"background": "fit"` keeps it inside 1920×1080 (special backgrounds; the user handles
   those). Pages with the same background get `.stage { background: transparent }`, pages with their own backdrop
   keep it.
-- Modals → `src/components/Modal/Modal<Name>.tsx` (wraps the project's `<Modal>`).
-- Popup styles (modal + alert) → a `// psd2ui:<unit>` block in `src/styles/base/_modal.scss`, replaced on re-install.
-- Alerts → `design/<event>/react/alerts/<unit>.md` holds the exact `showSuccess/showError/showConfirm(...)` call.
+- Popups are not generated (`"popups": "manual"`); nothing is written to `src/components/Modal/` or `_modal.scss`.
 - Mapped `field` / `list` elements carry `{/* TODO: replace with API: … */}`.
 - `generate-css` refreshes `Base.module.scss` with the new images.
 
@@ -217,7 +215,7 @@ npm run generate-css                      # or: bun run generate-css / node tool
 1. **Header first** (every page depends on it): `react` wrote one `design/<event>/react/layout/Header.tsx` +
    `Header.module.scss`. The project already has `src/layouts/Header.tsx`, so `install` keeps it (it only overwrites
    with `--force`, which also overwrites pages and images): merge by hand — replace the old header's markup/styles with
-   the generated ones, keep its logic (user name, event dates, `updateState('modalRulesStatus', true)` store flags), and
+   the generated ones, keep its logic (user name, event dates, existing store flags that open popups), and
    delete the old header styles it no longer uses. Turn the tabs into `NavLink`s: the header is taken from the first
    page unit, so the active-tab look of the other units (their own menu art) becomes the route-driven active class.
    Never API calls. Confirm it renders above every page and switches tabs.
@@ -232,17 +230,20 @@ npm run generate-css                      # or: bun run generate-css / node tool
    each `data-list` block into a hardcoded array + `.map()` and each `field` TODO into a value from that array (keep
    the `// TODO: replace with API` markers). Build continuous ribbons as one strip (`overflow-x: auto`, drag, wheel,
    arrows) and Story slideshows with progress bars + tap zones. Give controls a stable `data-testid` and, for every
-   unit of the feature that its mapping `trigger` cannot open by itself (story slides, scroll positions,
-   date-gated popups, in-game states), add `units[<unit>].open` to `mapping.json`, e.g.
+   unit of the feature that its mapping `trigger` cannot open by itself (story slides, scroll positions, in-game
+   states), add `units[<unit>].open` to `mapping.json`, e.g.
    `{"route": "/", "steps": [{"click": "[data-testid=story-next]", "times": 3}]}` or
-   `{"route": "/milestone", "steps": [{"js": "window.__debug.openGift()"}]}` (`steps`: selector, `{"click", "times"}`,
-   `{"js"}`, `{"wait"}`). The build worker stops after `tsc` passes; it does not verify. The main agent owns shared
-   files (`App.tsx`, store, `Header.tsx`, `_modal.scss` base rules) and wires them before dispatching.
-5. **Popups**: add each modal's `modal<Name>Status?: boolean` flag to `src/store/index.ts`, render `<Modal<Name> />` once
-   where the existing modals (e.g. `ModalRules`) are rendered, open it from the mapping `trigger`. Paste each alert's
-   `show…()` call where the action happens. Frame changes that belong to every popup (frame background, title bar,
-   close button, buttons) move from the psd2ui block into the base `.ReactModal__Content` / `.swal2-popup` rules.
-6. **Verify the running app — one verify/fix worker per page or popup group** (parallel), each looping
+   `{"route": "/milestone", "steps": [{"js": "window.__debug.ribbonTo('g2')"}]}` (`steps`: selector,
+   `{"click", "times"}`, `{"js"}` — idempotent, re-run after each viewport resize —, `{"wait"}`).
+   The build worker stops after `tsc` passes; it does not verify. The main agent owns shared
+   files (`App.tsx`, store, `Header.tsx`) and wires them before dispatching.
+5. **Popups: not built.** Every element that opens a popup (mapping `trigger`) is a `<button>` with a stable
+   `data-testid` and an `onClick` that does nothing yet except a marker for the team:
+   `onClick={() => { /* TODO: open popup <unit> (<Component>, <role>) */ }}` — or calls the existing store flag if the
+   project already has that popup (e.g. `updateState('modalRulesStatus', true)`). Do not create Modal components,
+   `show…()` calls, `_modal.scss` rules or `units[u].open` steps for popups. List the popups and their triggers in the
+   final report.
+6. **Verify the running app — one verify/fix worker per page or group of small states** (parallel), each looping
    verify → fix → verify until clean. Start the dev server once (main agent), then:
 
 ```bash
@@ -251,13 +252,13 @@ $P2U verify design/<event> --unit <unit> --url http://localhost:5173 --project .
 ```
 
 `--unit` derives everything from mapping.json + the manifests: the unit's reference and manifest, its route (or its
-parent screen's, or the page its trigger names: "… on /spin"), and for popups the overlay (`.ReactModal__Overlay` /
-`.swal2-container`, page behind hidden, compared in a centred 16:9 frame at every viewport) plus the clicks that open
-it, resolved from the mapping `trigger` (by the image it shows, its class, or its text). `units[u].open` replaces that
+parent screen's, or the page its trigger names: "… on /spin") and the clicks that open it, resolved from the mapping
+`trigger` (by the image it shows, its class, or its text). `units[u].open` replaces that
 resolution with exact steps. If a unit cannot be opened it prints the exact `--click` to add — then add `open` to
 mapping.json rather than passing flags each run. Texts mapped as data (`elements`, `lists`) that show other content
 in the app are noted as dynamic, not reported. `--unit all` writes `design/<event>/verify/summary.md`; the main agent
-reads only that table and dispatches one verify/fix worker per page or popup group with problems.
+reads only that table and dispatches one verify/fix worker per page with problems. Popup units are not in the table
+(`--unit <popup>` still verifies one by hand-built popup, for the team, if asked).
 
 The report checks every text (ink box, size, colour, font) and every image (the element showing that file must
 have the PSD box within 2px); repeated texts/icons are paired with the copy at their own place. `--viewports default`
@@ -281,9 +282,8 @@ PSD only by the active-tab state: that is explained once the route-driven active
 - **Strict interaction fidelity.** Follow REQUIREMENT.md interaction models; never invent controls that are not in
   the design.
 - **Mount at `/` when replacing an event**, and retire the obsolete event code.
-- **Popups use the project's components.** Content popups → `<Modal>` (`src/components/Modal/Modal.tsx`), notifications
-  → `showSuccess` / `showError` / `showConfirm` (`src/lib/alert.ts`); styled only in `src/styles/base/_modal.scss`.
-  Never a page or a new modal library.
+- **Popups are out of scope.** Do not build Modal components, sweetalert calls or popup styles; build only the
+  buttons that open them (TODO marker or an existing store flag). Never turn a popup into a page.
 - **CSS via modules for pages**, `@include px2res(prop, N)` for sizes (the react stage already does this); no inline
   layout styles. Class selectors only — tag selectors in a CSS module leak to the whole app.
 - **One component per file**, under `src/components/feature/<Feature>/`.
@@ -299,7 +299,8 @@ PSD only by the active-tab state: that is explained once the route-driven active
 | Passing `--model` inside Claude Code / Codex / omp | Agent mode: write the TASK.md answers yourself, no API key |
 | Missing fonts in the report | `--project .` resolves fonts from `_fonts.scss`; add missing font files to `public/fonts` |
 | Names clashing with existing images | `--prefix <event>_` on `assets` |
-| A popup built as a page / its own module | `role: modal` or `role: alert` in mapping.json; styles in `_modal.scss` |
+| A popup built as a page / its own module | `role: modal` or `role: alert` in mapping.json; leave it to the team |
+| Spending a worker on popup layout or Modal/sweetalert code | `"popups": "manual"`: skipped by layout/react/verify; only the trigger buttons are built |
 | Header copied into every page | Set `header` in mapping.json; `react` makes one `src/layouts/Header.tsx` (`z-index: 500`) |
 | Child page `.stage` hiding the global background | Remove its background; `background: transparent` |
 | Child screen background covering the header | Header `z-index: 500`, child backdrops `z-index: 1` |
@@ -308,7 +309,7 @@ PSD only by the active-tab state: that is explained once the route-driven active
 | New event under a subroute like `/sinh-nhat` | Mount at `/` and remove the obsolete event code |
 | Implementing all pages before the header works | Header first, confirm render and tab switching, then pages |
 | `install --force` to get the new header into an existing project | It also overwrites pages and images: merge `react/layout/Header.tsx` into `src/layouts/Header.tsx` by hand |
-| Main agent running the verify/fix loop itself late in a long session | Dispatch one verify/fix worker per page/popup group; main reads only `verify/summary.md` |
+| Main agent running the verify/fix loop itself late in a long session | Dispatch one verify/fix worker per page; main reads only `verify/summary.md` |
 | Split one layer → re-cut → check → split the next | Collect all split/title changes, run `assets` once, `install` updates the images |
 | Copying re-cut images into `public/images` by hand | `install` updates the images it installed earlier and removes ones no longer cut (if unreferenced) |
-| Guessing `--selector` / `--click` / `--ref` for popups | `verify design/<event> --unit <unit>` derives them from mapping.json |
+| Guessing `--selector` / `--click` / `--ref` for a state | `verify design/<event> --unit <unit>` derives them from mapping.json |

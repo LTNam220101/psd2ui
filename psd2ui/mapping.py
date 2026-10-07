@@ -13,6 +13,7 @@ Produces <out>/mapping.json:
   "animations": {"<unit>": {"<element or group id>": {"preset": "float", "trigger": "idle|enter|hover", "delay": 0.2}}},
   "header":   {"<unit>": "<group or element id of the persistent header in that unit>"},
   "background": "cover|fit",
+  "popups": "manual|build",
   "questions": ["design vs requirement conflicts / gaps"]
 }
 - units.<u>.open: exact steps that open a unit in the app, for `verify --unit` when its trigger cannot be resolved
@@ -78,15 +79,17 @@ Each unit becomes one React component. Look at each reference image before decid
                                                      "delay": 0.0, "note": "why"}}}}}},
   "header":   {{"<unit>": "<id of the group (or image) that is the persistent header in that page unit>"}},
   "background": "cover",
+  "popups": "manual",
   "questions": ["…"]
 }}
 ```
 
 Rules:
-- Popups use the project's building blocks, never a page: role "modal" for content popups (rules, history,
-  missions, reward lists… -> the project's <Modal> component, component name `Modal<Name>`), role "alert" for
-  notifications (claim success, error, login required, confirm a choice… -> showSuccess / showError /
-  showConfirm, set "alert_type"). Both are styled in src/styles/base/_modal.scss.
+- Popups are never pages: role "modal" for content popups (rules, history, missions, reward lists…, component name
+  `Modal<Name>`), role "alert" for notifications (claim success, error, login required, confirm a choice…, set
+  "alert_type"). Still give each its "trigger": the page element that opens it.
+- "popups": "manual" (default): the team builds popups by hand, so layout/react/verify --unit all skip popup units;
+  "build" lets psd2ui generate them (<Modal> / showSuccess-showError-showConfirm, _modal.scss).
 - "elements": only content that comes from data or changes at runtime (counters, user name, dates, rewards,
   progress, statuses). Static labels stay out.
 - "split": psd layer ids (the `#id` of the `layer` lines under an image, or from spec.md). Split when a
@@ -432,7 +435,7 @@ def prefill(out: Path) -> dict:
                      or any(_same(g, o) for other in among if other != name for o in cands[other])), None)
 
     data: dict = {"_prefilled": PREFILLED, "units": {}, "elements": {}, "lists": {}, "split": [], "animations": {},
-                  "header": {}, "background": "cover", "questions": []}
+                  "header": {}, "background": "cover", "popups": "manual", "questions": []}
     used: set[str] = set()
     for u in units:
         name = u["unit"]
@@ -557,6 +560,8 @@ def validate(out: Path, data: dict) -> list[str]:
     for x in data.get("split", []):
         if not (isinstance(x, int) or (isinstance(x, dict) and isinstance(x.get("id"), int))):
             probs.append(f"split entry {x!r}: expected a layer id or {{\"id\": <int>, \"name\": \"...\"}}")
+    if data.get("popups", "manual") not in ("manual", "build"):
+        probs.append(f"popups {data['popups']!r} (manual|build)")
     if data.get("background", "cover") not in ("cover", "fit"):
         probs.append(f"background {data['background']!r} (cover|fit)")
     for name, u in data.get("units", {}).items():

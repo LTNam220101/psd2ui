@@ -59,6 +59,39 @@ def units_in(out: Path, only: list[str] | None) -> list[str]:
     return units
 
 
+def popup_units(out: Path, mp: dict) -> set[str]:
+    """Popup units (role modal/alert) and every hidden unit drawn inside one (a tab of a popup)."""
+    parent = {}
+    for d in out.iterdir():
+        f = d / "manifest.json"
+        if f.exists():
+            for c in json.loads(f.read_text(encoding="utf-8")).get("state_units", []):
+                parent[c] = d.name
+    pops = set()
+    for u in units_in(out, None):
+        x, seen = u, set()
+        while x and x not in seen:
+            if popup.info(x, mp):
+                pops.add(u)
+                break
+            seen.add(x)
+            x = parent.get(x)
+    return pops
+
+
+def build_units(out: Path, only: list[str] | None, mp: dict) -> list[str]:
+    """Units to build. With mapping.json "popups": "manual" (default) the team builds popups by hand: popup units are
+    left out unless named with --unit."""
+    units = units_in(out, only)
+    if only or mp.get("popups", "manual") != "manual":
+        return units
+    pops = popup_units(out, mp)
+    if pops & set(units):
+        log(f"popups are built by hand (mapping.json \"popups\": \"manual\"): skipping {len(pops & set(units))} "
+            f"popup unit(s): {', '.join(sorted(pops & set(units)))}")
+    return [u for u in units if u not in pops]
+
+
 def requirement_path(a) -> Path | None:
     """--requirement, else ./REQUIREMENT.md (written by the create-requirement skill) when present."""
     if getattr(a, "requirement", None):
@@ -132,7 +165,7 @@ def cmd_layout(a) -> list[dict | None]:
                            requirement=req_text, with_motion=not a.no_motion,
                            record=getattr(a, "motion", False), project=project,
                            draft=not getattr(a, "no_draft", False), log=log)
-           for u in units_in(out, a.unit)]
+           for u in build_units(out, a.unit, M.load(out))]
     if mode == "agent":
         log("next: for each unit write layout/llm/round_0.md from its TASK.md, then "
             f"`psd2ui layout {out} --check --unit <unit>`")
@@ -150,7 +183,7 @@ def cmd_react(a) -> list[Path]:
     written = []
     shared_bg = event_background(out, mp)
     header_done = False
-    for u in units_in(out, a.unit):
+    for u in build_units(out, a.unit, mp):
         ldir = out / u / "layout"
         if not (ldir / "layout.html").exists():
             log(f"[{u}] no layout yet, skipped (run `psd2ui layout`)")
@@ -400,7 +433,7 @@ def verify_units(a) -> None:
     mp = M.load(out)
     names = units_in(out, None)
     every = "all" in a.unit
-    todo = names if every else units_in(out, a.unit)
+    todo = build_units(out, None, mp) if every else units_in(out, a.unit)
     given = {"ref": a.ref, "manifest": a.manifest, "out": a.out, "shot": a.shot, "click": a.click,
              "selector": a.selector, "route": a.route}
     if len(todo) > 1 and any(given.values()):

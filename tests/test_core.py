@@ -811,3 +811,16 @@ def test_viewport_rows_list_only_problems_that_size_adds(tmp_path):
            "images": [{"file": "a.png", "cls": "x", "x": 30 * 0.7115, "y": 10 * 0.7115, "w": 50 * 0.7115, "h": 50 * 0.7115}]}
     [row] = compare.viewport_check(ref, [], base_images, ([], regions), [cap], tmp_path, threshold=40, tol=4)
     assert [r["id"] for r in row["images"]] == ["a"]   # b was already missing at 1920x1080: not repeated
+
+
+def test_manual_popups_are_left_out_of_the_build_unless_named(tmp_path):
+    import json
+    from psd2ui import cli
+    for u, states in (("s", ["pop", "tab"]), ("pop", ["pop_tab"]), ("tab", []), ("pop_tab", [])):
+        (tmp_path / u).mkdir()
+        (tmp_path / u / "manifest.json").write_text(json.dumps({"state_units": states}))
+    mp = {"units": {"s": {"role": "screen"}, "pop": {"role": "modal", "component": "ModalRules"},
+                    "tab": {"role": "tab"}}}
+    assert cli.build_units(tmp_path, None, mp) == ["s", "tab"]          # the popup and the tab inside it
+    assert cli.build_units(tmp_path, ["pop"], mp) == ["pop"]             # named explicitly: built
+    assert cli.build_units(tmp_path, None, {**mp, "popups": "build"}) == ["pop", "pop_tab", "s", "tab"]

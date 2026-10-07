@@ -103,7 +103,11 @@ other tab/page), built on its own.
 
 ## Popups
 
-Popups never become pages; they use the project's own building blocks:
+By default (`mapping.json` `"popups": "manual"`) popups are built by hand by the team: `layout`, `react` and
+`verify --unit all` skip every `modal` / `alert` unit and the states drawn inside them (naming one with `--unit`
+still processes it). The mapping still records their role and `trigger`, so the page buttons that open them get
+built. `"popups": "build"` turns the generator below back on — popups never become pages; they use the project's
+own building blocks:
 
 | `role` | built with | styles |
 |---|---|---|
