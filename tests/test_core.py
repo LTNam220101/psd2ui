@@ -59,33 +59,6 @@ def test_component_name_must_be_identifier():
         react.convert("<div></div>", "", "bad name")
 
 
-def test_modal_conversion_uses_project_modal_and_drops_own_classes():
-    html = ('<div class="stage"><div class="ReactModal__Overlay"><div class="ReactModal__Content swing-in-top-fwd modal-rules">'
-            '<div class="modal-description"><div class="modal-title">Thể lệ</div></div>'
-            '<div class="modal-content"><p class="modal-rules__text">Hi</p></div><a class="close"></a>'
-            '</div></div></div>')
-    tsx, block = react.convert_modal(html, ".stage{width:1px} .modal-rules .x{margin:4px}", "ModalRules", "u1")
-    assert 'wrapperClassName="modal-rules"' in tsx          # <Modal> adds the other classes itself
-    assert 'title="Thể lệ"' in tsx and "hideConfirmButton" in tsx and "hideCloseButton" not in tsx
-    assert 'className="modal-rules__text"' in tsx           # global class, not a CSS-module lookup
-    assert ".stage" not in block and "px2res(margin, 4)" in block  # preview-only rules dropped
-    assert block.startswith("// psd2ui:u1 begin") and block.rstrip().endswith("// psd2ui:u1 end")
-
-
-def test_alert_conversion_builds_show_call():
-    html = ('<div class="stage"><div class="swal2-popup popup-alert popup-success popup-claim"><button class="swal2-close"></button>'
-            '<h2 class="swal2-title"><span>Chúc mừng</span></h2><div class="swal2-html-container">'
-            '<div class="popup-alert__message">Quà<br>sinh nhật</div><div class="popup-alert__items">'
-            '<div class="popup-alert__item"><div class="popup-alert__item--icon"><img src="assets/a.png"></div>'
-            '<div class="popup-alert__item--name">Vé</div></div></div></div>'
-            '<div class="swal2-actions"><button class="swal2-confirm">Nhận</button></div></div></div>')
-    call, _ = react.convert_alert(html, ".a{}", "u2", "success")
-    assert "showSuccess(" in call and '"Quà<br>sinh nhật"' in call
-    assert '"image": "/images/a.png"' in call and '"confirmBtn": "Nhận"' in call
-    assert '"customClass": "popup-success popup-claim"' in call   # showSuccess default class is replaced, so repeated
-    assert "canClose" not in call                                  # close button present
-
-
 # ------------------------------------------------------------------ psd helpers
 
 @pytest.mark.parametrize("ps,weight,italic", [
@@ -122,7 +95,7 @@ def test_popup_info_slug_and_roles():
     assert popup.info("c", mp) is None
 
 
-def test_install_block_is_idempotent(tmp_path):
+def test_install_block_is_idempotent_and_removable(tmp_path):
     f = tmp_path / "_modal.scss"
     f.write_text(".keep { color: red; }\n")
     one = "// psd2ui:u begin\n.a{}\n// psd2ui:u end\n"
@@ -130,6 +103,8 @@ def test_install_block_is_idempotent(tmp_path):
     assert popup.install_block(f, one.replace(".a{}", ".b{}"), "u") == "updated"
     text = f.read_text()
     assert text.count("psd2ui:u begin") == 1 and ".b{}" in text and ".a{}" not in text and ".keep" in text
+    assert popup.remove_block(f, "u") and not popup.remove_block(f, "u")
+    assert "psd2ui:u" not in f.read_text() and ".keep" in f.read_text()
 
 
 # ------------------------------------------------------------------ mapping validation
@@ -147,14 +122,19 @@ def test_mapping_validation(tmp_path):
     ok = {"units": {"u1": {"component": "Home", "role": "screen"}}, "elements": {"u1": {"t1": {"field": "a.b"}}},
           "animations": {"u1": {"img": {"preset": "float", "trigger": "idle"}}}, "split": [{"id": 3, "name": "x"}]}
     assert mapping.validate(tmp_path, ok) == []
-    bad = {"units": {"u1": {"component": "Rules", "role": "modal"}, "nope": {}},
+    bad = {"units": {"u1": {"component": "Rules", "role": "modal", "size": "huge"}, "nope": {}},
            "elements": {"u1": {"zzz": {}}},
            "animations": {"u1": {"img": {"preset": "wobble"}, "t1": {"preset": "float", "trigger": "hover"}}},
-           "split": ["x"]}
+           "split": ["x"], "popups": "build"}
     probs = " | ".join(mapping.validate(tmp_path, bad))
     for expected in ("unknown unit 'nope'", "unknown element id 'zzz'", "unknown preset 'wobble'",
-                     "is a idle preset, trigger says hover", "start with Modal", "split entry"):
+                     "is a idle preset, trigger says hover", "start with Modal", "split entry",
+                     "size 'huge' (large|normal)", "\"build\" was replaced by \"frame\""):
         assert expected in probs
+    alert = {"units": {"u1": {"component": "AlertOk", "role": "alert", "size": "large"}}}
+    assert "alerts have one frame" in " ".join(mapping.validate(tmp_path, alert))
+    assert mapping.validate(tmp_path, {"units": {"u1": {"component": "ModalA", "role": "modal", "size": "large"}},
+                                       "popups": "manual"}) == []
 
 
 # ------------------------------------------------------------------ verification logic
@@ -813,7 +793,7 @@ def test_viewport_rows_list_only_problems_that_size_adds(tmp_path):
     assert [r["id"] for r in row["images"]] == ["a"]   # b was already missing at 1920x1080: not repeated
 
 
-def test_manual_popups_are_left_out_of_the_build_unless_named(tmp_path):
+def test_build_units_frame_popups_by_default_manual_skips_them(tmp_path):
     import json
     from psd2ui import cli
     for u, states in (("s", ["pop", "tab"]), ("pop", ["pop_tab"]), ("tab", []), ("pop_tab", [])):
@@ -821,9 +801,10 @@ def test_manual_popups_are_left_out_of_the_build_unless_named(tmp_path):
         (tmp_path / u / "manifest.json").write_text(json.dumps({"state_units": states}))
     mp = {"units": {"s": {"role": "screen"}, "pop": {"role": "modal", "component": "ModalRules"},
                     "tab": {"role": "tab"}}}
-    assert cli.build_units(tmp_path, None, mp) == ["s", "tab"]          # the popup and the tab inside it
-    assert cli.build_units(tmp_path, ["pop"], mp) == ["pop"]             # named explicitly: built
-    assert cli.build_units(tmp_path, None, {**mp, "popups": "build"}) == ["pop", "pop_tab", "s", "tab"]
+    assert cli.build_units(tmp_path, None, mp) == ["pop", "s", "tab"]   # frame: the popup, not the state inside it
+    manual = {**mp, "popups": "manual"}
+    assert cli.build_units(tmp_path, None, manual) == ["s", "tab"]      # the popup and the tab inside it
+    assert cli.build_units(tmp_path, ["pop"], manual) == ["pop"]        # named explicitly: built
 
 
 def test_split_guesses_pick_item_pieces_and_data_texts_inside_merged_images():
@@ -839,3 +820,167 @@ def test_split_guesses_pick_item_pieces_and_data_texts_inside_merged_images():
     units = [{"unit": "u", "tree": [{"type": "image", "id": "card", "psd": [1], "box": [0, 0, 400, 400]}]}]
     got = {x["id"]: x["name"] for x in M._split_guesses(units, idx)}
     assert got == {2: "item", 3: "h2h_badge_5_0", 4: "item"}   # the frame and the hidden layer stay merged
+
+
+# ------------------------------------------------------------------ popup frames (popups: frame)
+
+def _txt(tid, content, box, color="#ffff18", size=60.0):
+    return {"type": "text", "id": tid, "psd": int(tid[1:]), "content": content, "box": box,
+            "font_postscript": "Baloo-Bold",
+            "css": {"font-size": f"{size}px", "line-height": f"{size * 1.1}px", "color": color, "text-align": "center"}}
+
+
+def _popup_design(tmp_path):
+    """Three large modals (one frame size), a normal modal and an alert, frames cut with popup_close/popup_button."""
+    def frame(n, box, close_box, btn_box, base):
+        return [_i(f"panel{n}", "popup", box, f"assets/panel{n}.png") | {"psd": [base]},
+                _i(f"x{n}", "x", close_box, f"assets/x{n}.png") | {"psd": [base + 1]},
+                _i(f"btn{n}", "btn nhan qua", btn_box, f"assets/btn{n}.png") | {"psd": [base + 2]}]
+    big = ([160, 100, 1600, 880], [1700, 110, 80, 80], [710, 930, 500, 100])
+    units = {
+        "ev__rules": [_i("dim", "Rectangle", [0, 0, 1920, 1080], "assets/dim.png"), *frame(1, *big, 10),
+                      _txt("t13", "Thể lệ", [900, 150, 120, 60])],
+        "ev__hist": [*frame(2, *big, 20), _txt("t23", "Lịch sử", [880, 152, 160, 60]),
+                     _txt("t24", "row", [400, 320, 1100, 400], "#ffffff", 40.0)],
+        "ev__list": [*frame(3, *big, 30), _txt("t33", "Danh sách", [300, 150, 300, 60]),
+                     _i("item", "quà", [400, 300, 1100, 500], "assets/item.png")],
+        "ev__miss": [*frame(4, [260, 160, 1400, 760], [1600, 150, 80, 80], [710, 870, 500, 100], 40),
+                     _txt("t43", "Nhiệm vụ", [880, 210, 160, 60]), _i("task", "row", [460, 330, 1000, 300],
+                                                                       "assets/task.png")],
+        "ev__ok": [*frame(5, [260, 180, 1400, 760], [1600, 170, 80, 80], [710, 890, 500, 100], 50),
+                   _txt("t53", "Chúc mừng", [860, 230, 200, 60]),
+                   _g("g56", "quà", [700, 360, 300, 350], [_i("card", "card", [700, 360, 300, 300], "assets/card.png"),
+                                                           _txt("t57", "Tên", [700, 670, 300, 40], "#ffffff", 40.0)])]}
+    for u, tree in units.items():
+        (tmp_path / u).mkdir()
+        (tmp_path / u / "manifest.json").write_text(json.dumps({"unit": u, "size": [1920, 1080], "tree": tree}))
+    split = [{"id": b + k, "name": n} for b in (10, 20, 30, 40, 50) for k, n in ((1, "popup_close"), (2, "popup_button"))]
+    mp = {"units": {"ev__rules": {"role": "modal", "component": "ModalRules", "size": "large"},
+                    "ev__hist": {"role": "modal", "component": "ModalHistory", "size": "large"},
+                    "ev__list": {"role": "modal", "component": "ModalList", "size": "large"},
+                    "ev__miss": {"role": "modal", "component": "ModalMissions", "size": "normal"},
+                    "ev__ok": {"role": "alert", "component": "AlertOk", "alert_type": "success"}},
+          "split": split}
+    return mp, popup.prepare(tmp_path, mp, {}, log=lambda m: None)
+
+
+def test_popup_size_classes_by_frame_area_hints_and_one_size():
+    panels = {"rules": (1617, 855), "hist": (1617, 855), "miss": (1439, 761), "ok": (1439, 761), "dl": (1229, 649),
+              "odd": (1300, 700)}
+    roles = {"rules": "modal", "hist": "modal", "miss": "modal", "ok": "alert", "dl": "modal", "odd": "modal"}
+    got = {u: s for u, (s, _) in popup.classify(panels, roles, {"dl": "tai hinh", "odd": "huong dan"}).items()}
+    # the two most used sizes are the classes; a smaller odd frame goes to the nearer one; a rules/guide name wins
+    assert got == {"rules": "large", "hist": "large", "miss": "normal", "dl": "normal", "odd": "large"}
+    assert "ok" not in got                                               # alerts have no size
+    one = popup.classify({"a": (1400, 760), "b": (1420, 770)}, {"a": "modal", "b": "modal"}, {"a": "the le"})
+    assert {u: s for u, (s, _) in one.items()} == {"a": "normal", "b": "normal"}   # one frame size: all normal
+
+
+def test_popup_frame_splits_cut_close_and_button_out_of_the_frame_image():
+    idx = {1: {"id": 1, "name": "popup", "kind": "smartobject", "w": 1600, "h": 880},
+           2: {"id": 2, "name": "x", "kind": "smartobject", "w": 80, "h": 80},
+           3: {"id": 3, "name": "btn nhan qua", "kind": "smartobject", "w": 500, "h": 100},
+           4: {"id": 4, "name": "scroll", "kind": "group"}}
+    units = [{"unit": "p", "size": [1920, 1080], "tree": [_i("f", "popup, x, btn nhan qua, scroll", [160, 100, 1600, 880])
+                                                          | {"psd": [1, 2, 3, 4]}]},
+             {"unit": "s", "size": [1920, 1080], "tree": [_i("g", "page art", [0, 0, 900, 900]) | {"psd": [1, 2]}]}]
+    got = popup.frame_splits(units, {"p": "modal", "s": "screen"}, idx)
+    assert [(s["id"], s["name"]) for s in got] == [(2, "popup_close"), (3, "popup_button")]  # panel + scroll stay
+
+
+def test_popup_parts_find_panel_close_button_title_and_content():
+    tree = [_i("dim", "Rectangle", [0, 0, 1920, 1080], "assets/dim.png"),
+            _i("panel", "nền popup, x", [220, 200, 1420, 830], "assets/p.png"),
+            _txt("t3", "Chúc mừng", [700, 290, 500, 70]),
+            _i("cake", "4", [560, 460, 320, 380], "assets/c.png"),
+            _txt("t5", "Hôm nay", [600, 300, 100, 30], size=30.0),
+            _g("g6", "btn nhan qua", [700, 870, 480, 115], [_i("b", "Group 10", [700, 870, 480, 115], "assets/b.png"),
+                                                            _txt("t7", "Nhận Quà", [800, 900, 260, 60])])]
+    p = popup.parts({"size": [1920, 1080], "tree": tree}, {})
+    assert p["panel"]["id"] == "panel" and [n["id"] for n in p["dims"]] == ["dim"]   # the dim is not the frame
+    assert p["close"] is None                                     # baked into 'nền popup, x': no split, no close
+    assert (p["button"]["id"], p["button_image"]["id"], p["button_text"]["content"]) == ("g6", "b", "Nhận Quà")
+    assert p["title"]["id"] == "t3"                               # topmost text of the top band
+    assert [n["id"] for n in p["content"]] == ["t3", "cake", "t5"]  # title leaves only when the theme shows it
+
+
+def test_popup_theme_from_representatives_with_content_areas(tmp_path):
+    _, data = _popup_design(tmp_path)
+    th, u = data["theme"], data["units"]
+    assert {c: t["rep"] for c, t in th.items()} == {"large": "ev__rules", "normal": "ev__miss", "alert": "ev__ok"}
+    assert th["large"]["frame"]["file"] == "assets/panel1.png" and th["large"]["frame"]["offset"] == [0.0, 0.0]
+    assert th["large"]["close"]["box"] == [1540, 10, 80, 80] and th["large"]["button"]["box"] == [550, 830, 500, 100]
+    # Lịch sử: same style, 2 px lower -> the theme title; its rows make the large content area
+    assert u["ev__hist"]["title"]["themed"] and any("title drawn" in n for n in u["ev__hist"]["notes"])
+    assert th["large"]["area_from"].endswith("ev__hist") and not u["ev__hist"]["area_override"]
+    assert u["ev__rules"]["area"] == th["large"]["area"] and u["ev__rules"]["count"] == 0
+    # Danh sách: left-aligned title stays content and its content box gets its own area
+    assert not u["ev__list"]["title"]["themed"] and "placed differently" in u["ev__list"]["title"]["why"]
+    assert u["ev__list"]["area_override"] and "t33" not in u["ev__list"]["exclude"]
+    # frame / close / button / dim never become content; the frame of another popup is aliased to the theme file
+    assert {"panel2", "x2", "btn2", "t23"} <= set(u["ev__hist"]["exclude"])
+    texts, regions = popup.alias_targets(([], [{"id": "panel2", "file": "panel2.png", "box": [0, 0, 1, 1]},
+                                               {"id": "dim", "file": "dim.png", "box": [0, 0, 1920, 1080]}]),
+                                         u["ev__hist"] | {"dims": ["dim"]}, th)
+    assert [(r["id"], r["file"]) for r in regions] == [("panel2", "panel1.png")]
+    assert (tmp_path / popup.REPORT_FILE).read_text().count("| ev__") == 5
+
+
+def test_popup_content_keeps_its_place_relative_to_the_frame_centre(tmp_path):
+    _, data = _popup_design(tmp_path)
+    a = data["units"]["ev__ok"]
+    # alert content area = the union of its content relative to its own panel; origin = where it starts on stage
+    assert a["area"][:2] == [440.0, 180.0] and a["origin"] == [700.0, 360.0]
+
+
+def test_popup_theme_css_overrides_base_popup_rules(tmp_path):
+    _, data = _popup_design(tmp_path)
+    css = popup.theme_css(data["theme"])
+    rules = dict(r.split(" { ", 1) for r in css.splitlines())
+    large = rules[".ReactModal__Content.modal-large"]
+    assert "width: 1600px;" in large and "url('assets/panel1.png') center / 100% 100% no-repeat" in large
+    assert "padding: 0;" in large and "min-height: 0;" in large and "box-shadow: none !important;" in large
+    normal = rules[".ReactModal__Content"]
+    assert "width: 1400px;" in normal and "top: 0px;" in normal and "left: 0px;" in normal  # centred frame
+    alert = rules[".swal2-container .swal2-popup.popup-alert"]
+    assert "display: block !important;" in alert and "padding: 0 !important;" in alert  # sweetalert2 inline grid
+    assert "font-size: 0;" in rules[".ReactModal__Content .modal-button .modal-button-confirm"]  # label in the art
+    assert "url('assets/x4.png')" in rules[".ReactModal__Content .close"]
+    assert "height: " in rules[".swal2-container .swal2-popup.popup-alert .swal2-html-container"]
+    assert "!important" in rules[".swal2-container .swal2-popup.popup-alert .swal2-html-container"]
+    title = rules[".ReactModal__Content.modal-large .modal-description .modal-title"]
+    assert "font-size: 60.0px;" in title and "color: #ffff18;" in title and "text-transform: none;" in title
+    scss = react.theme_scss(css)
+    assert scss.startswith("// psd2ui:modal-theme begin") and scss.rstrip().endswith("// psd2ui:modal-theme end")
+    assert "@include px2res(width, 1600);" in scss and "url(/images/panel1.png)" in scss
+
+
+def test_popup_round_converts_to_modal_on_project_modal(tmp_path):
+    mp, data = _popup_design(tmp_path)
+    for unit, comp in (("ev__hist", "ModalHistory"), ("ev__list", "ModalList")):
+        manifest = json.loads((tmp_path / unit / "manifest.json").read_text())
+        html, css, _ = popup.draft(manifest, data["units"][unit], data["theme"], mp, unit, {})
+        assert 'class="popup-body"' in html and "modal-large" in html
+        tsx, scss = react.convert_modal(html, css, comp, unit)
+        assert "import Modal from './Modal'" in tsx and f"import style from './{comp}.module.scss'" in tsx
+        assert "haveScroll" in tsx and "hideCancelButton" in tsx and "handleClickConfirm={close}" in tsx
+        assert "hideConfirmButton" not in tsx and "hideCloseButton" not in tsx
+        assert ".ReactModal__Content {" not in scss and "modal-title" not in scss       # theme rules stay global
+        assert ":global(.ReactModal__Content) .popup-body {" in scss
+    assert "title=" not in tsx and "Danh sách" in tsx                  # ev__list: title is content, no title prop
+    assert "wrapperClassName={`modal-large ${style['popup-area']}`}" in tsx
+    assert ":global(.ReactModal__Overlay) :global(.ReactModal__Content).popup-area :global(.modal-content)" in scss
+    assert ":global(.ReactModal__Content) .popup-body .item {" in scss   # beats the base `.ReactModal__Content p`
+
+
+def test_popup_round_converts_to_alert_call(tmp_path):
+    mp, data = _popup_design(tmp_path)
+    manifest = json.loads((tmp_path / "ev__ok" / "manifest.json").read_text())
+    html, css, _ = popup.draft(manifest, data["units"]["ev__ok"], data["theme"], mp, "ev__ok", {})
+    md, block = react.convert_alert(html, css, "ev__ok", "success", trigger="claim")
+    assert 'showSuccess("", {' in md and '"title": "Chúc mừng"' in md and "(claim)" in md
+    assert '"customClass": "popup-success popup-ok"' in md and '"confirmBtn": "OK"' in md
+    assert '\\"popup-body\\"' in md and "Tên" in md and "canClose" not in md
+    assert block.startswith("// psd2ui:ev__ok begin")
+    assert ".swal2-container .swal2-popup.popup-ok .popup-body .card {" in block
+    assert "url(/images/card.png)" in block and "swal2-title" not in block

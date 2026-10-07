@@ -76,10 +76,11 @@ psd2ui run DESIGN.psd --out design/event --model gemini:<id> --project . --prefi
 
 | key | effect |
 |---|---|
-| `units.<unit>.component` / `route` / `role` / `trigger` | React component name, route, popup/tab trigger; `role` `modal` / `alert` (+ `alert_type`) → see Popups |
+| `units.<unit>.component` / `route` / `role` / `trigger` | React component name, route, popup/tab trigger; `role` `modal` (+ `size` `large`/`normal`) / `alert` (+ `alert_type`) → see Popups |
 | `elements.<unit>.<id>.field` | dynamic text/image → `data-field` in the layout, `{/* TODO: replace with API: field */}` in TSX |
 | `lists.<unit>[].elements` | instances of one repeated item → identical items in a `data-list` container, TODO in TSX |
-| `split` (`{"id": layer, "name": "reward"}`) | a layer merged into bigger art becomes its own image on the next `assets` |
+| `split` (`{"id": layer, "name": "reward"}`) | a layer merged into bigger art becomes its own image on the next `assets` (`popup_close` / `popup_button`: a popup frame's close / action button) |
+| `popups` | `frame` (default): popups built on the themed project popups; `manual`: left to the team |
 | `questions` | design ↔ requirement gaps, printed by `map --check` |
 
 ## Output (`--out`)
@@ -95,9 +96,11 @@ mapping.json / MAPPING_TASK.md requirement ↔ design mapping (agent task + answ
 <unit>/layout/index.html       runnable preview (layout.html/.css = canonical, input.json = model input)
 <unit>/layout/verify_r<n>/     report.md, compare.png, diff.png, regions/ per refinement round
 react/pages/<Component>/       index.tsx + Style.module.scss (screens, tabs, pages)
-react/modals/Modal<Name>.tsx   content popups on the project's <Modal>
+react/modals/Modal<Name>.tsx   content popups on the project's <Modal> (+ Modal<Name>.module.scss: their content)
 react/alerts/<unit>.md         notification popups: the showSuccess/showError/showConfirm call to paste
-react/modal_scss/<unit>.scss   popup styles, merged into src/styles/base/_modal.scss by `install`
+react/modal_scss/              modal-theme.scss (the popup frames) + <unit>.scss (an alert's customHtml), merged into
+                               src/styles/base/_modal.scss by `install`
+popups.json / popups.md        popup frames chosen per class, what each popup uses (title, close, button, content area)
 ```
 
 A unit is one screen (artboard or canvas) or one hidden group covering ≥ 5% of the screen (popup,
@@ -105,22 +108,42 @@ other tab/page), built on its own.
 
 ## Popups
 
-By default (`mapping.json` `"popups": "manual"`) popups are built by hand by the team: `layout`, `react` and
-`verify --unit all` skip every `modal` / `alert` unit and the states drawn inside them (naming one with `--unit`
-still processes it). The mapping still records their role and `trigger`, so the page buttons that open them get
-built. `"popups": "build"` turns the generator below back on — popups never become pages; they use the project's
-own building blocks:
+Popups never become pages; they use the project's own building blocks, restyled from the design:
 
 | `role` | built with | styles |
 |---|---|---|
-| `modal` (rules, history, missions, reward lists…) | `src/components/Modal/Modal<Name>.tsx` wrapping `<Modal>` (react-modal), opened by a `modal<Name>Status` store flag | `src/styles/base/_modal.scss` |
-| `alert` (claim success, error, login required, confirm…) | `showSuccess` / `showError` / `showConfirm` from `src/lib/alert.ts` (sweetalert2) | `src/styles/base/_modal.scss` |
+| `modal` (rules, history, missions, reward lists…) | `Modal<Name>.tsx` wrapping `<Modal>` (react-modal), opened by a `modal<Name>Status` store flag, installed next to the project's `Modal.tsx` | frame: `psd2ui:modal-theme` block; content: `Modal<Name>.module.scss` |
+| `alert` (claim success, error, login required, confirm…) | `showSuccess` / `showError` / `showConfirm` from `src/lib/alert.ts` (sweetalert2), `customHtml` + `customClass` | frame: `psd2ui:modal-theme`; content: a `psd2ui:<unit>` block |
 
-The layout task for a popup unit prescribes the exact DOM those components render (`.ReactModal__Content` /
-`.swal2-popup.popup-alert` skeleton), plain global classes scoped under `.modal-<name>` / `.popup-<name>`.
-With `--project`, the preview loads the project's compiled `_modal.scss` and `sweetalert2.css` underneath, so it
-matches the app. `install` writes each popup's styles as a `// psd2ui:<unit> begin … end` block in `_modal.scss`
-(replaced on re-install, never duplicated) and copies `Modal<Name>.tsx` into `src/components/Modal/`.
+`"popups": "frame"` (default). A design has two modal frames — `size` `large` (`.ReactModal__Content.modal-large`,
+usually rules / history, `haveScroll`) and `normal` (`.ReactModal__Content`) — and one alert frame (`.swal2-popup`)
+drawn like the normal modal. `layout` / `build` extract, per class, from the most representative popup (frame size
+shared by the most popups, then close + button + title, then the least content): the frame panel image (a full-stage
+dim layer is the overlay, left out), the title (topmost text in the top band: band position + text style), the close
+button, the action button (its label baked in the art or HTML text) and the content area (union of the content of
+the class's popups). That becomes one `// psd2ui:modal-theme begin … end` block appended to
+`src/styles/base/_modal.scss` (replaced on re-install): sizes via px2res, frame image `100% 100%`, no
+border/radius/padding/gradient, children absolutely placed, selectors as specific as the projects' base rules and
+later in the file, `!important` only where the base or sweetalert2 use it. Each popup then gets only its content:
+everything but frame / title / close / button, laid out by the page draft relative to the content area (popups with
+another frame size keep their place relative to the frame centre). A title is the component's `title` when it has
+the theme title's style and place, else it stays content; content that does not fit the class area gets its own
+(`popup-area` wrapper class / alert block). `<out>/popups.md` says what was chosen and why.
+
+- The prefill proposes the splits that cut the frame panel alone (`popup_close`, `popup_button` inside the frame
+  image) and the `size` of every modal (frames grouped by size; the bigger of the two most used = large; a rules /
+  history name or title = large; one frame size = all normal).
+- The preview of a popup round is the DOM `<Modal>` / `showMessage` render, on `theme.css` (the theme in px); only
+  `.popup-body` is the popup's own. Rounds from before frame mode are replaced by a new draft.
+- `"popups": "manual"`: the team builds popups by hand; `layout`, `react` and `verify --unit all` skip popup units and
+  the states drawn inside them (naming one with `--unit` still builds it on the theme).
+- Hidden states drawn inside a popup (a tab of a popup) are not built in frame mode.
+
+Birthday event (8 popups, 1 PSD re-cut with 14 proposed frame splits, `build` 49 s for 24 units): large from Thể lệ,
+normal from Nhiệm vụ, alert from Thông báo. In the app (verify, page behind hidden): Thể lệ 0.09 %, Nhiệm vụ 1.12 %,
+Thông báo nhận quà 0.62 %, Thông báo 0.17 %, Danh sách quà 0.56 %, all texts and images on their PSD boxes; Lịch sử
+3.4 % (its title is drawn 6 px lower than Thể lệ's). Popups drawn on another frame (download notice 1229×649, birthday
+reward with a purple title) show the class frame: their frame/button boxes are reported off.
 
 ## Cut rules (`assets`)
 
@@ -194,7 +217,7 @@ already matches the PSD instead of copying numbers by hand (`--no-draft` to skip
 - mapping `data-field` / `data-list` / motion presets applied
 
 Measured on 3 PSDs (10 units, 89 texts, fonts from FCM.challenge): 0 text issues, pixel mismatch 0–4.2 %, 12–27 s
-per PSD, no tokens. Popup units (`role` modal/alert) get no draft yet (they need the Modal/sweetalert skeleton).
+per PSD, no tokens. Popup units get a draft of their content on the popup theme (see Popups).
 
 ## Verify by unit
 
@@ -214,6 +237,9 @@ the PSD box. Unresolvable triggers print the exact `--click` to add; explicit fl
   positions, date-gated popups). `map --check` validates it.
 - Texts mapped as data (`elements` / `lists`) that show other content in the app are noted `dynamic (field)`, not
   reported as NOT FOUND.
+- Popups (frame mode): the popup's own frame / close / button images are checked as the theme's files at the popup's
+  PSD boxes (popups.json), its full-stage dim layer is the overlay. verify captures the first `.ReactModal__Overlay`:
+  a generated modal must replace the project's own one on the same store flag (e.g. `RulesModal` → `ModalRules`).
 
 On the birthday event (24 units): every popup with a resolvable trigger opens without flags (the_le, lịch sử,
 danh sách quà — via "on /spin" + its asset name, nhiệm vụ, download via `open`), and Thể lệ goes from 3/4 viewports
@@ -227,22 +253,24 @@ it installed that the cut no longer produces — unless something in `src/` stil
 
 ## Build in one step
 
-`psd2ui build DIR --project .` runs, for every page unit (popups skipped with `"popups": "manual"`): the draft +
-check (4 units at a time, `--jobs`), React conversion (pages, shared header, event background), install (pages,
-images — updating the ones it installed — header styles, background block) and the project's `generate-css` with its
-package manager. Units that already have a round are re-checked, not re-drafted. It ends with the routes to wire and
-the units that are not clean. Birthday event, 16 page units: 21 s.
+`psd2ui build DIR --project .` runs, for every unit (popups on the popup theme, skipped with `"popups": "manual"`): the
+draft + check (4 units at a time, `--jobs`), React conversion (pages, modals, alert calls, shared header, event
+background, popup theme), install (pages, modals, images — updating the ones it installed — header styles, background
+and popup blocks) and the project's `generate-css` with its package manager. Units that already have a round are
+re-checked, not re-drafted. It ends with the routes and popups (store flags, alert calls) to wire and the units that
+are not clean. Birthday event, 16 page units: 21 s.
 
 ## Prefilled mapping
 
 The prefill also proposes `split` candidates: layers inside a merged image that look dynamic — data-like texts and
-pieces named like an item/badge/icon/player or by an item id (e.g. `925000021`), at most a quarter of their image.
+pieces named like an item/badge/icon/player or by an item id (e.g. `925000021`), at most a quarter of their image —
+and, in popup frames, the close (`popup_close`) and action button (`popup_button`) layers.
 On the birthday PSD: 20 proposals, 19 of them chosen by the mapping agent in a real run (it chose 65 in total).
 
 `psd2ui map DIR` (agent mode) writes `mapping.json` prefilled with deterministic guesses when it does not exist yet
 (never overwritten): component names, roles (main screen `/`; hidden groups → `modal` / `alert` when they are one
 centred panel, else `tab`), the header per page unit, lists (≥3 identical evenly spaced siblings, fade-up stagger),
-dynamic-looking texts (numbers, x10, dates, %, `Label: value`, user name) and `"background": "cover"`. Each guess has
+dynamic-looking texts (numbers, x10, dates, %, `Label: value`, user name), modal `size`s and `"background": "cover"`. Each guess has
 a `note`; the top-level `_prefilled` key marks it unreviewed and `map --check` keeps reminding until it is removed.
 FIX 1308: 5 units with the right roles, both headers (g426, g293), 3 lists, 22 fields. Known misses: static texts with
 numbers flagged as dynamic, perspective carousels not seen as lists, every hidden in-page state becomes `tab`.

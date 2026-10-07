@@ -3,7 +3,7 @@
 Produces <out>/mapping.json:
 {
   "units":    {"<unit>": {"component": "EventHome", "requirement_screen": "…", "role": "screen|tab|page|modal|alert",
-                          "alert_type": "success|error|confirm (alerts)", "route": "/",
+                          "alert_type": "success|error|confirm (alerts)", "size": "large|normal (modals)", "route": "/",
                           "trigger": "how the state opens (popups/tabs)",
                           "open": {"route": "/", "steps": ["<selector>", {"click": "<sel>", "times": 3},
                                                            {"js": "<code>"}, {"wait": 500}]}}},
@@ -13,7 +13,7 @@ Produces <out>/mapping.json:
   "animations": {"<unit>": {"<element or group id>": {"preset": "float", "trigger": "idle|enter|hover", "delay": 0.2}}},
   "header":   {"<unit>": "<group or element id of the persistent header in that unit>"},
   "background": "cover|fit",
-  "popups": "manual|build",
+  "popups": "frame|manual",
   "questions": ["design vs requirement conflicts / gaps"]
 }
 - units.<u>.open: exact steps that open a unit in the app, for `verify --unit` when its trigger cannot be resolved
@@ -30,6 +30,9 @@ Produces <out>/mapping.json:
 - header: the persistent site header per page unit -> one shared Header component (`react`), removed from pages.
 - background: "cover" (default) = the event background also fills the viewport bands outside the 16:9 stage;
   "fit" = it stays inside the 1920x1080 stage (only when the design/requirement says so).
+- popups: "frame" (default) = the project's popup styles are themed from the design's frames (normal / large modal,
+  alert; units.<u>.size picks the modal frame) and each popup gets only its content (popup.py); "manual" = the team
+  builds popups by hand.
 
 Two ways to produce it:
   - agent (Claude Code / Codex / omp): `psd2ui map DIR` writes MAPPING_TASK.md and, when DIR has no mapping.json
@@ -46,7 +49,7 @@ from pathlib import Path
 
 from PIL import Image, ImageStat
 
-from . import llm, motion, plan
+from . import llm, motion, plan, popup
 from . import psd as P
 
 TASK = """# Map the requirement to the design
@@ -70,6 +73,7 @@ Each unit becomes one React component. Look at each reference image before decid
 {{
   "units":    {{"<unit>": {{"component": "PascalCaseName", "requirement_screen": "screen/flow name from the requirement",
                          "role": "screen|tab|page|modal|alert", "alert_type": "success|error|confirm (alert only)",
+                         "size": "large|normal (modal only)",
                          "route": "/path (screens only)", "trigger": "what opens it (popups/tabs), e.g. click 'Thể lệ'"}}}},
   "elements": {{"<unit>": {{"<element id>": {{"field": "camelCase data path, e.g. user.turns", "note": "rule from the requirement"}}}}}},
   "lists":    {{"<unit>": [{{"field": "missions", "elements": ["<element ids that are instances of the repeated item>"],
@@ -79,7 +83,7 @@ Each unit becomes one React component. Look at each reference image before decid
                                                      "delay": 0.0, "note": "why"}}}}}},
   "header":   {{"<unit>": "<id of the group (or image) that is the persistent header in that page unit>"}},
   "background": "cover",
-  "popups": "manual",
+  "popups": "frame",
   "questions": ["…"]
 }}
 ```
@@ -88,8 +92,11 @@ Rules:
 - Popups are never pages: role "modal" for content popups (rules, history, missions, reward lists…, component name
   `Modal<Name>`), role "alert" for notifications (claim success, error, login required, confirm a choice…, set
   "alert_type"). Still give each its "trigger": the page element that opens it.
-- "popups": "manual" (default): the team builds popups by hand, so layout/react/verify --unit all skip popup units;
-  "build" lets psd2ui generate them (<Modal> / showSuccess-showError-showConfirm, _modal.scss).
+- "popups": "frame" (default): psd2ui restyles the project's popups from the design — two modal frames (modal "size":
+  "large" = the big frame, usually rules/history; "normal" = the other) and one alert frame drawn like the normal
+  modal — and builds only each popup's content. Split the close button (name `popup_close`) and the action button
+  (name `popup_button`) out of a popup's frame image so the frame panel is cut alone (the prefill proposes them).
+  "manual": the team builds popups by hand, so layout/react/verify --unit all skip popup units.
 - "elements": only content that comes from data or changes at runtime (counters, user name, dates, rewards,
   progress, statuses). Static labels stay out.
 - "split": psd layer ids (the `#id` of the `layer` lines under an image, or from spec.md). Split when a
@@ -437,7 +444,7 @@ def prefill(out: Path) -> dict:
                      or any(_same(g, o) for other in among if other != name for o in cands[other])), None)
 
     data: dict = {"_prefilled": PREFILLED, "units": {}, "elements": {}, "lists": {}, "split": [], "animations": {},
-                  "header": {}, "background": "cover", "popups": "manual", "questions": []}
+                  "header": {}, "background": "cover", "popups": "frame", "questions": []}
     used: set[str] = set()
     for u in units:
         name = u["unit"]
@@ -488,8 +495,22 @@ def prefill(out: Path) -> dict:
                                       "note": "default: repeated list items enter with a 0.06 s stagger"}
             data["lists"][name] = lists
             data["animations"][name] = anims
-    pops = {n for n, e in data["units"].items() if e["role"] in ("modal", "alert")}  # built by hand by default
-    data["split"] = _split_guesses([u for u in units if u["unit"] not in pops], _spec_index(out))
+    roles = {n: e["role"] for n, e in data["units"].items() if e["role"] in ("modal", "alert")}
+    panels, hints = {}, {}
+    for u in units:
+        if u["unit"] in roles:
+            pr = popup.parts(u, {})
+            if pr["panel"]:
+                panels[u["unit"]] = tuple(pr["panel"]["box"][2:])
+                hints[u["unit"]] = f"{_words(u['unit'].split('__')[-1])} {_words(pr['title']['content']) if pr['title'] else ''}"
+    for name, (size, why) in popup.classify(panels, roles, hints).items():
+        e = data["units"][name]
+        e["size"] = size
+        e["note"] += f"; size {size}: {why}"
+    idx = _spec_index(out)
+    frames = popup.frame_splits(units, roles, idx)
+    taken = {s["id"] for s in frames}
+    data["split"] = frames + [s for s in _split_guesses(units, idx) if s["id"] not in taken]
     return data
 
 
@@ -599,6 +620,14 @@ def validate(out: Path, data: dict) -> list[str]:
         if role == "modal" and u.get("component") and not u["component"].startswith("Modal"):
             probs.append(f"units.{name}: modal component names start with Modal (project convention), "
                          f"e.g. Modal{u['component']}")
+        if "size" in u:
+            if role == "alert":
+                probs.append(f"units.{name}: size {u['size']!r} on an alert (alerts have one frame, drawn like the "
+                             "normal modal): remove it")
+            elif role != "modal":
+                probs.append(f"units.{name}: size {u['size']!r} applies to modals only")
+            elif u["size"] not in popup.SIZES:
+                probs.append(f"units.{name}: size {u['size']!r} (large|normal)")
     for comp in {v.get("component") for v in data.get("units", {}).values()}:
         if comp and not re.fullmatch(r"[A-Z][A-Za-z0-9]*", comp):
             probs.append(f"component name {comp!r} is not PascalCase")
@@ -610,8 +639,9 @@ def validate(out: Path, data: dict) -> list[str]:
     for x in data.get("split", []):
         if not (isinstance(x, int) or (isinstance(x, dict) and isinstance(x.get("id"), int))):
             probs.append(f"split entry {x!r}: expected a layer id or {{\"id\": <int>, \"name\": \"...\"}}")
-    if data.get("popups", "manual") not in ("manual", "build"):
-        probs.append(f"popups {data['popups']!r} (manual|build)")
+    if data.get("popups", "frame") not in popup.MODES:
+        probs.append(f"popups {data['popups']!r} (frame|manual" + ("; \"build\" was replaced by \"frame\")"
+                                                                   if data["popups"] == "build" else ")"))
     if data.get("background", "cover") not in ("cover", "fit"):
         probs.append(f"background {data['background']!r} (cover|fit)")
     for name, u in data.get("units", {}).items():

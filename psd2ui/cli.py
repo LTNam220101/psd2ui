@@ -80,16 +80,20 @@ def popup_units(out: Path, mp: dict) -> set[str]:
 
 
 def build_units(out: Path, only: list[str] | None, mp: dict) -> list[str]:
-    """Units to build. With mapping.json "popups": "manual" (default) the team builds popups by hand: popup units are
-    left out unless named with --unit."""
+    """Units to build. mapping.json "popups": "frame" (default): popup units are built on the shared popup theme and
+    the hidden states drawn inside a popup (not app states) are left out; "manual": the team builds popups by hand,
+    popup units and their states are left out. Units named with --unit are always processed."""
     units = units_in(out, only)
-    if only or mp.get("popups", "manual") != "manual":
+    if only:
         return units
-    pops = popup_units(out, mp)
-    if pops & set(units):
-        log(f"popups are built by hand (mapping.json \"popups\": \"manual\"): skipping {len(pops & set(units))} "
-            f"popup unit(s): {', '.join(sorted(pops & set(units)))}")
-    return [u for u in units if u not in pops]
+    pops = popup_units(out, mp) & set(units)
+    if popup.mode(mp) == "manual":
+        skip, why = pops, "popups are built by hand (mapping.json \"popups\": \"manual\")"
+    else:
+        skip, why = {u for u in pops if not popup.info(u, mp)}, "states drawn inside a popup"
+    if skip:
+        log(f"{why}: skipping {len(skip)} unit(s): {', '.join(sorted(skip))}")
+    return [u for u in units if u not in skip]
 
 
 def requirement_path(a) -> Path | None:
@@ -160,19 +164,20 @@ def cmd_layout(a) -> list[dict | None]:
     req = requirement_path(a)
     req_text = req.read_text(encoding="utf-8") if req else None
     mode = "check" if a.check else ("api" if a.model else "agent")
-    project = Path(a.project).expanduser() if getattr(a, "project", None) else None
 
     def one(u: str, m: str = mode):
         r = layout.run_unit(out, u, m, table, model=a.model, refine=a.refine, max_tokens=a.max_tokens,
                             requirement=req_text, with_motion=not a.no_motion,
-                            record=getattr(a, "motion", False), project=project,
-                            draft=not getattr(a, "no_draft", False), log=log)
+                            record=getattr(a, "motion", False), draft=not getattr(a, "no_draft", False), log=log)
         if r is None and m == "agent" and getattr(a, "check_existing", False) \
                 and any((out / u / "layout" / "llm").glob("round_*.md")):
             r = one(u, "check")  # build: units that already have rounds are re-checked, not re-drafted
         return r
 
-    units = build_units(out, a.unit, M.load(out))
+    mp = M.load(out)
+    units = build_units(out, a.unit, mp)
+    if any(popup.info(u, mp) for u in units):  # frames of every popup of the design -> popups.json (shared theme)
+        popup.prepare(out, mp, table, log)
     if mode == "api":
         return [one(u) for u in units]
     # drafts and checks are independent per unit (each its own browser): run a few at once
@@ -199,8 +204,9 @@ def generate_css(project: Path) -> None:
 
 
 def cmd_build(a) -> None:
-    """One step from the mapped design to the project: drafts (generated + checked, page units only), React pages,
-    shared header and background, install, generate-css. Then a summary of what is left to wire."""
+    """One step from the mapped design to the project: drafts (generated + checked: pages, and popups on the shared
+    popup theme), React pages / modals / alert calls, shared header and background, install, generate-css. Then a
+    summary of what is left to wire."""
     out, project = Path(a.out), Path(a.project).expanduser()
     t0 = time.time()
     a.check, a.model, a.refine, a.max_tokens, a.unit, a.check_existing = False, None, 1, 16000, None, True
@@ -222,12 +228,30 @@ def cmd_build(a) -> None:
         + (f"; not clean (see <unit>/layout/FIX.md): {', '.join(bad)}" if bad else "; all clean"))
     log("next: routes in src/App.tsx — " + "; ".join(f"{r}: {', '.join(c)}" for r, c in sorted(routes.items()))
         + f" — merge {out}/react/layout/Header.tsx into src/layouts/Header.tsx, then one feature worker per route")
+    built = set(build_units(out, None, mp))
+    plans = popup.load(out)
+    for u, p in (plans or {}).get("units", {}).items():
+        if u not in built or p.get("class") is None:
+            continue
+        e = mp["units"][u]
+        trig = f" — opened by: {e['trigger']}" if e.get("trigger") else ""
+        if p["role"] == "modal":
+            comp = component_name(u, {}, mp)
+            comp = comp if comp.startswith("Modal") else f"Modal{comp}"
+            flag = f"{comp[0].lower()}{comp[1:]}Status"
+            log(f"popup {comp} ({p['class']}): add `{flag}?: boolean` to src/store, render <{comp} /> once (e.g. "
+                f"MainLayout), open with updateState('{flag}', true){trig}")
+        else:
+            log(f"popup {u} (alert): paste the call from {out}/react/alerts/{u}.md{trig}")
+    if plans:
+        log(f"popup frames and what each popup uses: {out / popup.REPORT_FILE}")
 
 
 def cmd_react(a) -> list[Path]:
-    """Screens/tabs/pages -> react/pages/<Component>/ (CSS module). Popups follow the project conventions:
-    modal -> react/modals/Modal<Name>.tsx (<Modal>), alert -> react/alerts/<unit>.md (showSuccess/showError/
-    showConfirm call); their styles -> react/modal_scss/<unit>.scss, merged into src/styles/base/_modal.scss."""
+    """Screens/tabs/pages -> react/pages/<Component>/ (CSS module). Popups (frame mode) follow the project
+    conventions: modal -> react/modals/Modal<Name>.tsx (<Modal>) + Modal<Name>.module.scss (its content), alert ->
+    react/alerts/<unit>.md (showSuccess/showError/showConfirm call) + react/modal_scss/<unit>.scss (its customHtml);
+    the popup frames -> react/modal_scss/modal-theme.scss. Both blocks go into src/styles/base/_modal.scss."""
     out = Path(a.out)
     names = dict(n.split("=", 1) for n in (a.name or []))
     mp = M.load(out)
@@ -235,7 +259,9 @@ def cmd_react(a) -> list[Path]:
     written = []
     shared_bg = event_background(out, mp)
     header_done = False
-    for u in build_units(out, a.unit, mp):
+    units = build_units(out, a.unit, mp)
+    plans = popup.load(out) if any(popup.info(u, mp) for u in units) else None
+    for u in units:
         ldir = out / u / "layout"
         if not (ldir / "layout.html").exists():
             log(f"[{u}] no layout yet, skipped (run `psd2ui layout`)")
@@ -245,17 +271,24 @@ def cmd_react(a) -> list[Path]:
         css = (ldir / "layout.css").read_text(encoding="utf-8")
         comp = component_name(u, names, mp)
         pop = popup.info(u, mp)
+        plan = (plans or {}).get("units", {}).get(u) if pop else None
+        if pop and plan is None:
+            log(f"[{u}] popup without a frame plan ({out / popup.PLAN_FILE}): run `psd2ui build` / `layout` first")
+            continue
+        if pop and plan.get("class") is None:
+            pop = None  # no frame image: built like a page
         try:
             if pop and pop[0] == "modal":
                 comp = comp if comp.startswith("Modal") else f"Modal{comp}"
                 tsx, block = react.convert_modal(html, css, comp, u, stage_w=w, stage_h=h)
                 f = rdir / "modals" / f"{comp}.tsx"
+                s = rdir / "modals" / f"{comp}.module.scss"
+                (rdir / "modal_scss" / f"{u}.scss").unlink(missing_ok=True)  # modals have no _modal.scss block
             elif pop:
-                call, block = react.convert_alert(html, css, u, pop[2], stage_w=w, stage_h=h)
-                trigger = mp.get("units", {}).get(u, {}).get("trigger", "")
-                tsx = (f"# {u} (alert, {pop[2]})\n\nCall where it is triggered" + (f" ({trigger})" if trigger else "")
-                       + ":\n\n```ts\n" + call + "```\n")
+                tsx, block = react.convert_alert(html, css, u, pop[2], stage_w=w, stage_h=h,
+                                                 trigger=mp.get("units", {}).get(u, {}).get("trigger", ""))
                 f = rdir / "alerts" / f"{u}.md"
+                s = rdir / "modal_scss" / f"{u}.scss"
             else:
                 manifest = json.loads((out / u / "manifest.json").read_text(encoding="utf-8"))
                 bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
@@ -290,11 +323,18 @@ def cmd_react(a) -> list[Path]:
             continue
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(tsx, encoding="utf-8")
-        s = rdir / "modal_scss" / f"{u}.scss"
         s.parent.mkdir(parents=True, exist_ok=True)
         s.write_text(block, encoding="utf-8")
         written.append(f)
-        log(f"[{u}] {pop[0]} -> {f}, styles -> {s} (for src/styles/base/_modal.scss)")
+        log(f"[{u}] {pop[0]} ({plan['class']}) -> {f}, content styles -> {s}")
+    if plans and plans["theme"]:
+        rep = next(iter(plans["theme"].values()))["rep"]
+        w, h = json.loads((out / rep / "manifest.json").read_text(encoding="utf-8"))["size"]
+        s = rdir / "modal_scss" / f"{popup.THEME_BLOCK}.scss"
+        s.parent.mkdir(parents=True, exist_ok=True)
+        s.write_text(react.theme_scss(popup.theme_css(plans["theme"]), stage_w=w, stage_h=h, name=popup.THEME_BLOCK),
+                     encoding="utf-8")
+        log(f"popup theme ({', '.join(plans['theme'])}) -> {s} (for src/styles/base/_modal.scss)")
     if shared_bg:
         blk = rdir / "base_scss" / "background.scss"
         blk.parent.mkdir(parents=True, exist_ok=True)
@@ -412,17 +452,26 @@ def cmd_install(a) -> None:
         base = project / "src" / "styles" / "base" / "_base.scss"
         how = popup.install_block(base, bg_blk.read_text(encoding="utf-8"), "background")
         log(f"{how} psd2ui:background block in {base} (#main-body)")
-    for f in sorted((rdir / "modals").glob("*.tsx")) if (rdir / "modals").exists() else []:
-        dest = project / "src" / "components" / "Modal" / f.name
+    mdir = popup.modal_dir(project)
+    if (rdir / "modals").exists() and not (mdir / "Modal.tsx").exists():
+        log(f"note: no Modal.tsx in {mdir}: the generated modals import it from './Modal'")
+    for f in sorted((rdir / "modals").glob("*")) if (rdir / "modals").exists() else []:
+        dest = mdir / f.name
+        rel = dest.relative_to(project).as_posix()
         if dest.exists() and not a.force:
-            skipped.append(f"src/components/Modal/{f.name}")
+            skipped.append(rel)
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(f, dest)
-        log(f"installed modal {dest}  (add its `modal…Status` flag to src/store/index.ts and render it once, "
-            "e.g. in MainLayout, like ModalRules)")
+        if f.suffix == ".tsx":
+            log(f"installed modal {rel} (+ {f.stem}.module.scss)")
     modal_scss = project / "src" / "styles" / "base" / "_modal.scss"
-    for f in sorted((rdir / "modal_scss").glob("*.scss")) if (rdir / "modal_scss").exists() else []:
+    mp = M.load(out)
+    for u, e in mp.get("units", {}).items():  # popups built by an earlier psd2ui put whole modals in _modal.scss
+        if e.get("role") == "modal" and popup.remove_block(modal_scss, u):
+            log(f"removed the old psd2ui:{u} block from {modal_scss} (modals are themed now)")
+    blocks = sorted((rdir / "modal_scss").glob("*.scss")) if (rdir / "modal_scss").exists() else []
+    for f in sorted(blocks, key=lambda f: f.stem != popup.THEME_BLOCK):  # the theme first, popup blocks after it
         how = popup.install_block(modal_scss, f.read_text(encoding="utf-8"), f.stem)
         log(f"{how} psd2ui:{f.stem} block in {modal_scss}")
     for f in sorted((rdir / "alerts").glob("*.md")) if (rdir / "alerts").exists() else []:
@@ -496,6 +545,7 @@ def verify_units(a) -> None:
     manifests = {u: json.loads((out / u / "manifest.json").read_text(encoding="utf-8")) for u in names}
     table = fonts.resolve(Path(a.project).expanduser(), None) if a.project else None
     viewports = compare.parse_viewports(a.viewports) if a.viewports else ()
+    plans = popup.load(out)  # popups (frame mode): frame / close / button are the theme's images
 
     def one(u: str) -> dict:
         plan = compare.override(compare.unit_plan(out, u, mp, manifests), ref=a.ref, manifest=a.manifest, out=a.out,
@@ -527,6 +577,8 @@ def verify_units(a) -> None:
         else:
             targets = compare.mark_dynamic(compare.targets_from_manifest(
                 json.loads(Path(plan["manifest"]).read_text(encoding="utf-8")), table), mp, u)
+            if plans and popup.info(u, mp) and not a.manifest:
+                targets = popup.alias_targets(targets, plans["units"].get(u), plans["theme"])
         try:
             rep = compare.run(ref, Path(plan["out"]), url=url, shot_path=Path(a.shot) if a.shot else None,
                               targets=targets, selector=plan["selector"], clicks=clicks, wait=a.wait,

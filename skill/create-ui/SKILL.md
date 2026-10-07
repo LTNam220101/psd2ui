@@ -4,8 +4,8 @@ description: >-
   Use when given a PSD design (or design assets) and asked to build a new UI feature, screen or event site in this
   React project. Runs the psd2ui pipeline: exact Photoshop asset export, PSD layer/text spec, REQUIREMENT.md ↔ design
   mapping, generated and pre-checked pages installed in one step, then one worker per feature that builds and verifies
-  it against the PSD render. Popups (Modal / sweetalert) are out of scope: the team builds them by hand. Hardcoded
-  text, no API yet.
+  it against the PSD render. Popups reuse the project's Modal (normal / `modal-large`) and sweetalert alert, themed
+  from the design. Hardcoded text, no API yet.
 ---
 
 # create-ui
@@ -53,7 +53,7 @@ What keeps it there (measured on three runs of the same event: 81–91 min befor
   message at the end of Step 2. Proceed with the stated defaults if the user says so; never stop again until the
   final report.
 - Long commands run in the background; wait for their result instead of polling or restarting them.
-- Popups are not built (see Step 5).
+- Popups are themed, not built from scratch (Step 3): two modal sizes + one alert.
 
 ## Step 0 — Requirement
 
@@ -92,13 +92,16 @@ $P2U map design/<event>            # MAPPING_TASK.md + a prefilled mapping.json 
 
 The prefill guesses component names, roles, the header per page unit, lists, dynamic-looking texts, `split`
 candidates (item icons, badges, data texts baked into bigger images — each with a `note`), `"background": "cover"`
-and `"popups": "manual"`. **One mapping worker** reads MAPPING_TASK.md, opens the unit reference images and corrects
+and `"popups": "frame"`. **One mapping worker** reads MAPPING_TASK.md, opens the unit reference images and corrects
 the file **in place** (never rewrites the JSON), then deletes `_prefilled` and runs `map --check`:
 - `units`: component names (from the requirement), route, `role`:
   - `screen` / `tab` / `page` → a page;
-  - `modal` / `alert` (+ `alert_type`): **only to mark popups** — the team builds them; with `"popups": "manual"`
-    (keep it) the pipeline skips these units and every state drawn inside them;
-  - `trigger`: the page element that opens a popup/tab (that button is still built).
+  - `modal` (+ `"size": "large" | "normal"`) / `alert` (+ `alert_type`; always the normal frame). The design has two
+    modal frame sizes: the big one is usually rules / history (`large` → `wrapperClassName="modal-large"`), the
+    small one the rest; alerts look like the normal modal. Check the prefilled sizes and the prefilled
+    `popup_close` / `popup_button` splits (the X and the button cut out of each frame image, so the frame panel is
+    cut alone) before the one re-cut;
+  - `trigger`: the page element that opens a popup/tab.
 - `elements` (data fields), `lists` (repeated items), `animations`, `header`, `background` (`cover`, or `fit` only if
   the design says the background must stay inside 1920×1080).
 - `split`: keep the prefilled candidates that are really dynamic/interactive, remove decoration, add what is missing
@@ -124,6 +127,17 @@ to React pages (`src/pages/<Component>/`, CSS modules with px2res), cuts the sha
 earlier, never the project's own) and runs `generate-css`. About 20 s for 16 units. It ends with the routes to wire
 and lists units that are not clean (usually a missing font).
 
+**Popups** (`"popups": "frame"`): instead of building each popup, `build` themes the project's own popup styles from
+the design — one managed block `// psd2ui:modal-theme` appended to `src/styles/base/_modal.scss` restyles
+`.ReactModal__Content` (normal frame), `.ReactModal__Content.modal-large` (large frame) and `.swal2-popup` (alert):
+frame image, title position/style, close button, content area, button art. Then each popup's own content is
+generated like a page and placed in the content area: modals → `src/components/Modal/Modal<Name>.tsx` (+ module
+scss) using the existing `<Modal>` (`wrapperClassName="modal-large"` for large, `title`, `haveScroll` for large);
+alerts → `design/<event>/react/alerts/<unit>.md` with the exact `showSuccess/showError/showConfirm(...)` call.
+`design/<event>/popups.md` says which unit each frame came from and which popups do not fit the two frames
+(a different frame size or title style): those keep their content relative to the frame centre — check them. Never
+hand-edit the `psd2ui:modal-theme` block (re-run `build`).
+
 ## Step 4 — Main agent: shared wiring (~2 min)
 
 1. **Header**: merge `design/<event>/react/layout/Header.tsx` + `Header.module.scss` into the project's
@@ -131,7 +145,10 @@ and lists units that are not clean (usually a missing font).
    a route-driven active class. `z-index: 500`.
 2. **Routes** in `src/App.tsx` under `MainLayout` (event at `/`, obsolete event pages removed). State units (slides,
    tabs, segments, game states) are not routes: they become parts of their page's feature.
-3. Start the dev server once, in the background.
+3. **Popups**: add each generated modal's `modal<Name>Status?: boolean` flag to `src/store/index.ts` and render
+   `<Modal<Name> />` once (e.g. in `MainLayout`), **replacing** any existing modal on the same purpose (e.g. the old
+   `RulesModal` → `ModalRules`; if both stay, verify measures the wrong one). `build` prints the flags and alert calls.
+4. Start the dev server once, in the background.
 
 ## Step 5 — One feature worker per route (parallel, `ui-worker`): build → verify → fix
 
@@ -150,9 +167,11 @@ section, the rules below, and this loop:
    `{"route": "/", "steps": [{"click": "[data-testid=story-next]", "times": 3}]}` or
    `{"route": "/milestone", "steps": [{"js": "window.__debug.ribbonTo('g2')"}]}` (`js` steps should be idempotent:
    "go to state X").
-3. **Popup triggers**: every element that opens a popup is a `<button data-testid=…>` with
-   `onClick={() => { /* TODO: open popup <unit> (<Component>, <role>) */ }}`, or the existing store flag if the
-   project already has that popup. No Modal components, `show…()` calls or `_modal.scss` rules.
+3. **Popups of the feature**: buttons that open a modal set its store flag (`updateState('modal<Name>Status', true)`);
+   actions that show an alert paste the call from `design/<event>/react/alerts/<unit>.md` and replace the sample
+   `customHtml` / items with the hardcoded data. Rules/history content: hardcoded or from the existing params, with a
+   TODO. Add `units[<popup>].open` (`{"js": "…set the flag / call show…"}`) when its trigger cannot be clicked
+   directly (date-gated, after a game). Do not restyle the modal frame: it comes from the theme.
 4. `npx tsc --noEmit`, then **verify its own units** as soon as they build:
 
 ```bash
@@ -177,8 +196,8 @@ $P2U verify design/<event> --unit all --url http://localhost:5173 --project .   
 ```
 
 Read only `design/<event>/verify/summary.md`. Re-dispatch a worker for a route only if a row has unexplained
-problems. Run `tsc` + build. The final report lists: routes and what works, explained differences, the popups left
-for the team with their trigger buttons, open questions, anything guessed.
+problems. Run `tsc` + build. The final report lists: routes and what works, popups and how they open, explained
+differences, open questions, anything guessed.
 
 ## Rules
 
@@ -189,8 +208,8 @@ for the team with their trigger buttons, open questions, anything guessed.
 - **Continuous ribbons** are one horizontal scroll strip, not click-to-swap screens.
 - **Strict interaction fidelity.** Follow REQUIREMENT.md; never invent controls that are not in the design.
 - **Mount at `/` when replacing an event**, and retire the obsolete event code.
-- **Popups are out of scope.** Build only the buttons that open them (TODO marker or existing store flag); never a
-  Modal component, sweetalert call, popup style, or a popup turned into a page.
+- **Popups use the project's components**, themed by psd2ui: `<Modal>` normal or `modal-large`, alerts through
+  `src/lib/alert.ts`. Never a new modal library, never a popup turned into a page, never hand-edit the theme block.
 - **CSS modules**, `@include px2res(prop, N)` for sizes, class selectors only, no inline layout styles.
 - **One component per file**, under `src/components/feature/<Feature>/`.
 - **Images come from the pipeline** (`public/images/`, installed by `build`), never exported by hand.
@@ -209,7 +228,7 @@ for the team with their trigger buttons, open questions, anything guessed.
 | Workers on the default (Opus) agent | `ui-worker` for every slice |
 | Main agent reading reports / fixing pages late in a long session | Dispatch the route's worker again; main reads only `verify/summary.md` |
 | Names clashing with existing images | `--prefix <event>_` on `assets` |
-| Building a popup | `"popups": "manual"`; only its trigger button, with a TODO |
+| Building a popup from scratch / restyling its frame by hand | `"popups": "frame"`: `build` themes the frame; workers only wire flags/calls and data |
 | Header copied into every page / `install --force` for the header | `build` writes one Header; merge it into `src/layouts/Header.tsx` by hand |
 | Child `.stage` hiding the global background / covering the header | Transparent `.stage`; header `z-index: 500`, backdrops `z-index: 1` |
 | Ribbon split into screens; pagination buttons invented | One strip; Story progress bars + tap zones |

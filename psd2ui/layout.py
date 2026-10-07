@@ -11,6 +11,7 @@ Per unit writes <out>/<unit>/layout/:
   layout.html, layout.css    current/best answer, asset paths as assets/<file> (input to the react stage)
   index.html, style.css      the same, runnable preview (open in a browser)
   fonts.css                  @font-face for the preview (from --project / --fonts)
+  theme.css                  popups (frame mode): the shared popup theme, loaded before style.css
   input.json                 the element list given to the model
   TASK.md / FIX.md           agent mode: what to write next
   llm/round_<n>.md           answers
@@ -161,17 +162,20 @@ def llm_elements(nodes: list[dict], font_table: dict, missing: set[str], fields:
     return out
 
 
+def _rel(s: str) -> str:
+    """Asset paths of a layout (assets/<file>) as seen from <unit>/layout/ (the preview files)."""
+    return re.sub(r"(?<![\w/.])assets/", "../../assets/", s)
+
+
 def write_preview(ldir: Path, html: str, css: str, bg_color: str) -> Path:
-    def rel(s: str) -> str:
-        return re.sub(r"(?<![\w/.])assets/", "../../assets/", s)
     (ldir / "layout.html").write_text(html + "\n", encoding="utf-8")
     (ldir / "layout.css").write_text(css + "\n", encoding="utf-8")
-    (ldir / "style.css").write_text(rel(css) + "\n", encoding="utf-8")
-    base = "".join(f"<link rel=\"stylesheet\" href=\"{f}\">\n" for f in ("sweetalert2.css", "modal-base.css")
-                   if (ldir / f).exists())  # popup units: the project's own popup CSS underneath, as in the app
+    (ldir / "style.css").write_text(_rel(css) + "\n", encoding="utf-8")
+    # popup units (frame mode): the shared popup theme underneath, as _modal.scss is in the app
+    base = '<link rel="stylesheet" href="theme.css">\n' if (ldir / "theme.css").exists() else ""
     doc = ("<!doctype html>\n<html><head><meta charset=\"utf-8\">\n<link rel=\"stylesheet\" href=\"fonts.css\">\n"
            f"<style>html,body{{margin:0;padding:0;background:{bg_color}}}</style>\n" + base +
-           "<link rel=\"stylesheet\" href=\"style.css\">\n</head><body>\n" + rel(html) + "\n</body></html>\n")
+           "<link rel=\"stylesheet\" href=\"style.css\">\n</head><body>\n" + _rel(html) + "\n</body></html>\n")
     (ldir / "index.html").write_text(doc, encoding="utf-8")
     return ldir / "index.html"
 
@@ -226,7 +230,7 @@ def context_text(unit: str, requirement: str | None, mp: dict) -> str:
 
 def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | None = None, refine: int = 1,
              max_tokens: int = 16000, requirement: str | None = None, with_motion: bool = True,
-             record: bool = False, project: Path | None = None, draft: bool = True, log=print) -> dict | None:
+             record: bool = False, draft: bool = True, log=print) -> dict | None:
     """mode: "api" (call --model, auto fix rounds) | "agent" (write TASK.md) | "check" (verify latest answer)."""
     udir = out / unit
     manifest = json.loads((udir / "manifest.json").read_text(encoding="utf-8"))
@@ -253,15 +257,19 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
                if bg else "")
     ctx = context_text(unit, requirement, mp)
     pop = popup.info(unit, mp)
+    plans = popup.load(out) if pop else None
+    plan = (plans or {}).get("units", {}).get(unit) if pop else None
+    if pop and (plan is None or plan.get("class") is None):
+        if plan is None:
+            log(f"[{unit}] no popup frame plan ({out / popup.PLAN_FILE}): run `psd2ui layout`/`build` on the design "
+                "(not --unit alone) first; built as a page draft")
+        pop = None
     if pop:
-        has_base = False
-        if project:
-            for f in popup.base_css(project, ldir):
-                if f.startswith("!"):
-                    log(f"[{unit}] {f[1:]}")
-                elif f == "modal-base.css":
-                    has_base = True
-        ctx = popup.prompt_section(pop[0], pop[1], pop[2], has_base) + ctx
+        (ldir / "theme.css").write_text(_rel(popup.preview_css(plans["theme"], (w, h))), encoding="utf-8")
+        targets = popup.alias_targets(targets, plan, plans["theme"])
+        ctx = popup.prompt_section(pop[0], plan, out) + ctx
+    elif (ldir / "theme.css").exists():
+        (ldir / "theme.css").unlink()
     fmt = dict(w=w, h=h, bg_rule=bg_rule, context=ctx,
                motion=motion.prompt_section() if with_motion else "No animation: add no animation or transition.\n",
                elements=json.dumps(elements, ensure_ascii=False))
@@ -273,27 +281,36 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
         sec = out / manifest["screen"] / "sections"
         img = f"the image `{ref}`" + (f" (zoom crops: `{sec}`)" if manifest["kind"] == "screen" else "")
         task = PROMPT.format(image_ref=img, **fmt)
-        make_draft = draft and pop is None and not rounds
+        # popups: a round from before frame mode (no .popup-body) is replaced by a new draft
+        stale = pop is not None and rounds and not any('class="popup-body"' in r.read_text(encoding="utf-8")
+                                                       for r in rounds)
+        make_draft = draft and (not rounds or stale)
         if make_draft:
             from . import draft as D
-            html, css, notes = D.build(manifest, font_table, mp, unit)
-            (ldir / "llm" / "round_0.md").write_text(f"```html\n{html}\n```\n\n```css\n{css}\n```\n", encoding="utf-8")
+            if pop:
+                html, css, notes = popup.draft(manifest, plan, plans["theme"], mp, unit, font_table)
+            else:
+                html, css, notes = D.build(manifest, font_table, mp, unit)
+            n0 = int(rounds[-1].stem.split("_")[1]) + 1 if stale else 0
+            if stale:
+                log(f"[{unit}] rounds without .popup-body (built before popups: frame): new draft round_{n0}.md")
+            (ldir / "llm" / f"round_{n0}.md").write_text(f"```html\n{html}\n```\n\n```css\n{css}\n```\n",
+                                                     encoding="utf-8")
             for nt in notes:
                 log(f"[{unit}] draft: {nt}")
-            task += (f"\n---\nA generated draft is in `{ldir / 'llm' / 'round_0.md'}`: exact positions (absolute inside "
+            task += (f"\n---\nA generated draft is in `{ldir / 'llm' / f'round_{n0}.md'}`: exact positions (absolute inside "
                      "PSD-group containers, flex for evenly spaced rows/columns), text placed with the font metrics, "
                      "mapping attributes and motion already applied. It has been checked: read "
-                     f"`{ldir / 'FIX.md'}`. Improve it into round_1.md: semantic BEM names, components and flex/grid "
+                     f"`{ldir / 'FIX.md'}`. Improve it into round_{n0 + 1}.md: semantic BEM names, components and flex/grid "
                      "where elements form rows, columns or lists, <button>/<a> for interactive things; keep every "
                      f"check green. Then run `{check_cmd}`.\n")
         else:
             task += (f"\n---\nOpen the image first. Write your answer (the ```html and ```css blocks) to "
                      f"`{ldir / 'llm' / 'round_0.md'}`, then run `{check_cmd}` and follow `{ldir / 'FIX.md'}`.\n")
         (ldir / "TASK.md").write_text(task, encoding="utf-8")
-        log(f"[{unit}] agent task -> {ldir / 'TASK.md'}" + (" (+ checked draft round_0.md)" if make_draft else ""))
+        log(f"[{unit}] agent task -> {ldir / 'TASK.md'}" + (f" (+ checked draft round_{n0}.md)" if make_draft else ""))
         if make_draft:
-            return run_unit(out, unit, "check", font_table, requirement=requirement, with_motion=with_motion,
-                            project=project, log=log)
+            return run_unit(out, unit, "check", font_table, requirement=requirement, with_motion=with_motion, log=log)
         return None
 
     if mode == "check":
