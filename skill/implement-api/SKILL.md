@@ -66,7 +66,11 @@ everywhere through `src/models/<Domain>.ts` getters on the cache (create-config 
 in models). Add the prefetches the plan suggests to `App.tsx` (or the existing auth hook) and the getters. Pages never
 re-query app-wide data.
 
-## Step 3 — One worker per route (parallel, `ui-worker`)
+## Step 3 — One worker per route + one for the app layout (parallel, `ui-worker`)
+
+Dispatch them together with the Step 2 worker (give them the getter names as a contract): one per route section of
+the plan, and one for the "App layout" section (header data, modals: history with cursor pagination, missions, reward
+list, rules) — otherwise nobody owns the shared modals.
 
 Give each worker its route's section of `API_PLAN.md`, the files it owns (its feature dir and page), the getters from
 Step 2, the requirement section, your decisions from Step 1, the rules below, and this loop:
@@ -86,7 +90,11 @@ Step 2, the requirement section, your decisions from Step 1, the rules below, an
 4. **Actions file** for the check: `design/api/actions/<route>.json` (`root.json` for `/`; a step list), e.g.
    `[{"click": "[data-testid=spin-btn]"}, {"expect": "POST /spin"}, {"expect_refetch": "GET /me/state"},
    {"expect_text": {"selector": "[data-testid=spin-count]", "equals_field": "GET /me/state spins"}}]` (`changes`,
-   `equals`, `contains`, `attr`; `{"js": …}` / `{"wait": ms}` to reach a state). Each action runs once on the test account: do not include actions the user marked as not to run.
+   `equals`, `contains`, `attr`; `{"js": …}` / `{"wait": ms}` to reach a state). Each file starts from a fresh load.
+   Actions that cannot be repeated on the account (claims, one-time rewards) go in `design/api/actions/once/<route>.json`:
+   run them once in your own check (`--actions design/api/actions/once`), then keep only their load/read checks in the
+   main file — the final check would fail on an already-claimed item. Never include actions the user marked as not to
+   run.
 5. `npx tsc --noEmit` (no new errors), then:
 
 ```bash

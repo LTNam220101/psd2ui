@@ -330,6 +330,15 @@ and invalidates `/me/state` for `claimedStreakIds`, `POST /phase1-milestone/clai
 site sends no API call (client baseUrl env unset: `GET /me` expected but not sent on every route); after setting it and
 wiring the spin balance from `/me/state`, `verify-api` passes 4/4 routes, 4/4 action steps, ≈11 s.
 
+`--actions` also takes a directory of per-route files written by parallel workers (`spin.json` → `/spin`,
+`root.json` → `/`, or `{route: [steps]}`); each file starts from a fresh load (`{"reload": true}` is inserted).
+Non-repeatable actions (claims) live in `actions/once/` and are run once by the wiring worker only.
+
+Full trial on the birthday site (implement-api skill, 6 Sonnet workers: app-wide data, 4 routes, app modals):
+≈ 10 min, workers $2.81; final `verify-api` 4/4 routes green (24 API calls, 3 mutations, 0 schema errors, 0 double
+fetch), `tsc` and `vite build` clean; 9 TODOs left with reasons (numbers baked into images, no player image or
+streak/cake reward data in the API, rewind image upload needs a capture library).
+
 ## Speed and regression
 
 - Render cache `<out>/.cache/render`: re-running `assets` renders only new/changed jobs (1STFCM_WEBPHASE3: cold 27 s,

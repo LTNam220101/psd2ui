@@ -150,7 +150,7 @@ def run_steps(page, steps: list, calls: list, eps: list[dict], lock, load_end: i
             sel = st["expect_text"]["selector"]
             texts[sel] = _text(page, sel, st["expect_text"].get("attr"))
     cursor, last_mut = 0, None
-    for st in steps:
+    for idx, st in enumerate(steps):
         st = {"click": st} if isinstance(st, str) else st
         res = {"step": st, "ok": True, "detail": ""}
         try:
@@ -165,6 +165,14 @@ def run_steps(page, steps: list, calls: list, eps: list[dict], lock, load_end: i
                 page.wait_for_timeout(300)
             elif "wait" in st:
                 page.wait_for_timeout(int(st["wait"]))
+            elif "reload" in st:  # each action file starts from a fresh load (modals closed, state reset)
+                compare._load(page, page.url)
+                page.wait_for_timeout(int(st.get("wait", 1000)))
+                cursor = len(calls)
+                for later in steps[idx + 1:]:  # `changes` compares with the state after this load
+                    if isinstance(later, dict) and isinstance(later.get("expect_text"), dict):
+                        spec = later["expect_text"]
+                        texts[spec["selector"]] = _text(page, spec["selector"], spec.get("attr"))
             elif "expect" in st or "expect_refetch" in st:
                 method, path = parse_expect(st.get("expect") or st.get("expect_refetch"))
                 start = cursor if "expect" in st else (last_mut + 1 if last_mut is not None else cursor)
@@ -369,6 +377,8 @@ def load_actions(path: Path) -> dict[str, list]:
         if isinstance(data, list):
             data = {"/" if f.stem in ("root", "index") else "/" + f.stem.replace("_", "/"): data}
         for r, steps in data.items():
+            if acts.get(r):
+                acts[r].append({"reload": True})
             acts.setdefault(r, []).extend(steps)
     return acts
 
