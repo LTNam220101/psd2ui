@@ -15,6 +15,8 @@ The judgement steps (map, layout) are done by whoever runs the CLI:
   psd2ui install DIR --project PATH            copy assets -> public/images, components -> src/pages
   psd2ui verify  DIR --unit U|all --url URL    diff the running app against each unit (inputs from mapping.json)
   psd2ui verify  --ref PNG --url URL           diff any page against a reference
+  psd2ui api     PROJECT [--design DIR] [--probe]   API wiring plan -> design/api/API_PLAN.md + api.json
+  psd2ui verify-api PROJECT --url URL [--actions F]  record the app's API calls per route, check them vs the schema
 """
 
 from __future__ import annotations
@@ -608,6 +610,31 @@ def verify_units(a) -> None:
         sys.exit(1)
 
 
+def _cookie(a) -> str | None:
+    """Session cookie: --cookie, else $PSD2UI_COOKIE (never written to any output)."""
+    import os
+    return a.cookie or os.environ.get("PSD2UI_COOKIE") or None
+
+
+def cmd_api(a) -> None:
+    from . import api
+    project = Path(a.project).expanduser().resolve()
+    out = Path(a.out).expanduser() if a.out else project / "design" / "api"
+    api.run(project, out, schema=a.schema, design=Path(a.design).expanduser() if a.design else None,
+            do_probe=a.probe, cookie=_cookie(a), host=a.host, log=log)
+
+
+def cmd_verify_api(a) -> None:
+    from . import apiverify
+    project = Path(a.project).expanduser().resolve()
+    out = Path(a.out).expanduser() if a.out else project / "design" / "api" / "verify"
+    ok = apiverify.run(project, a.url, out, routes=a.routes, cookie=_cookie(a),
+                       actions=Path(a.actions).expanduser() if a.actions else None, schema=a.schema, wait=a.wait,
+                       jobs=a.jobs, log=log)
+    if not ok:
+        sys.exit(1)
+
+
 def cmd_run(a) -> None:
     out = Path(a.out)
     loaded = load_psd(a.psd)
@@ -721,6 +748,25 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--background-fit", action="store_true",
                    help="the event background stays inside the stage: flat bands around it are not an issue")
     p.add_argument("--out")
+    p = sub.add_parser("api", help="API wiring plan: endpoints, client code, cache effects, TODO -> field matches")
+    p.add_argument("project", help="React project (create-ui output with `TODO: replace with API` markers)")
+    p.add_argument("--design", help="design dir with mapping.json (field notes help matching)")
+    p.add_argument("--schema", help="OpenAPI URL or file (default: the project's generate script / openapi-ts config)")
+    p.add_argument("--out", help="output dir (default PROJECT/design/api): API_PLAN.md, api.json, samples/")
+    p.add_argument("--probe", action="store_true", help="GET every endpoint that needs no unknown param (never another "
+                   "method) with the cookie; save samples, check them against the schema")
+    p.add_argument("--cookie", help="session cookie 'name=value; …' (default $PSD2UI_COOKIE); never stored")
+    p.add_argument("--host", help="API host for --probe (default: the schema URL's host)")
+    p = sub.add_parser("verify-api", help="run the app, record its API calls per route, check them against the schema")
+    p.add_argument("project")
+    p.add_argument("--url", required=True, help="app root on the dev server, e.g. http://localhost:5173")
+    p.add_argument("--routes", nargs="+", help="routes to load (default: every <Route> of the app)")
+    p.add_argument("--cookie", help="session cookie for the app origin (default $PSD2UI_COOKIE); never stored")
+    p.add_argument("--actions", help="JSON {route: [steps]}: click/js/wait + expect / expect_refetch / expect_text")
+    p.add_argument("--schema", help="OpenAPI URL or file (default: as `psd2ui api`)")
+    p.add_argument("--wait", type=int, default=1500, help="ms to wait after load for late requests (default 1500)")
+    p.add_argument("--jobs", type=int, default=4, help="routes checked at the same time (default 4)")
+    p.add_argument("--out", help="output dir (default PROJECT/design/api/verify): report.md, report.json")
     p = sub.add_parser("bench", help="benchmark extract+assets on PSDs, reconstruction accuracy, regression check")
     p.add_argument("psds", nargs="+")
     p.add_argument("--out", default="bench/out")
@@ -760,6 +806,10 @@ def main(argv: list[str] | None = None) -> None:
             cmd_verify(a)
         elif a.cmd == "bench":
             cmd_bench(a)
+        elif a.cmd == "api":
+            cmd_api(a)
+        elif a.cmd == "verify-api":
+            cmd_verify_api(a)
         elif a.cmd == "run":
             cmd_run(a)
     except (render.RenderError, llm.LLMError) as e:

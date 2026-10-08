@@ -275,6 +275,61 @@ a `note`; the top-level `_prefilled` key marks it unreviewed and `map --check` k
 FIX 1308: 5 units with the right roles, both headers (g426, g293), 3 lists, 22 fields. Known misses: static texts with
 numbers flagged as dynamic, perspective carousels not seen as lists, every hidden in-page state becomes `tab`.
 
+## API wiring (`api`, `verify-api`)
+
+After `build`, the site shows hardcoded data with `// TODO: replace with API: <field>` markers. Two commands give the
+wiring agent everything deterministic, so it never reads the whole OpenAPI schema itself:
+
+```bash
+psd2ui api . --design design/event [--probe]        # -> design/api/API_PLAN.md, api.json, samples/
+psd2ui verify-api . --url http://localhost:5173 [--actions design/api/actions.json]  # -> design/api/verify/report.md
+```
+
+`api PROJECT`:
+
+- **Schema**: `--schema URL|FILE`, else the URL of the project's openapi script (`openapi-typescript <url>`,
+  `openapi-ts -i <src>`) or `openapi-ts.config.ts` `input` (`env.VITE_…` resolved from `.env*`), else
+  `src/@types/schema.yaml`; the first that loads wins (failures become open points). `$ref`s are inlined (name kept),
+  3.1 null unions become nullable, the base path comes from `servers[0].url`.
+- **Stack** and exact code per endpoint: openapi-react-query (`$api.useQuery('get', '/me/state', {})`, key
+  `['get', '/me/state', {}]`, `$api.useMutation('post', '/spin')`, type `components['schemas']['def-4']`), @hey-api
+  (`getStateOptions()` / `getStateQueryKey()` / `spinMutation()` / `GetStateResponse`, looked up in the generated
+  `sdk.gen.ts` + `@tanstack/react-query.gen.ts`; names it has to compute are marked *derived*), plain openapi-fetch.
+  Open points: committed types missing schema paths, a client `baseUrl` env var that is unset or misses the base path,
+  a generated hey-api client out of sync with the schema.
+- **App-wide data**: queries in App / hooks / layouts / models (and where they are mounted) and the `readCache`
+  getters → "read it with `getUserInfo()`, never re-query"; GETs without params used by ≥ 2 routes → prefetch + getter.
+- **Cache effects** for every mutation × GET: *replace* (same root schema), *upsert by id* (response or its list =
+  items of a GET list with an id key), *merge* (root fields with the same name and type; the GET fields left are listed
+  as "not returned"), *append* (response `phase1MilestoneId` → GET `claimedPhase1MilestoneIds`) → `setQueryData` code;
+  fields named after the action (`/spin` → `spins`), id lists filled from the request (`/streak/{id}` →
+  `claimedStreakIds`) and list items whose enum names the action (history `sourceType: 'spin'`, when the response
+  names a reward) → `invalidateQueries` code. Same tag / path prefix / the list a request id comes from → "check";
+  config endpoints (`/config`, `/params`) are never invalidated. The agent confirms each with the requirement.
+- **TODOs** per route (`<Route>` + static imports; layout / modals = "app"), identical markers merged, 2 lines of
+  context, top 3 endpoint fields by token overlap (identifiers like `config_Streak` weigh more, mapping.json notes
+  less); action TODOs (`POST spin …`, `claim …`) matched to mutations. Each route section lists its actions (TODO
+  match, request id read on the route, or path named like the route) with request (where each value comes from),
+  response and cache code, then the endpoints it uses — an agent wires a route reading only its section.
+- `--probe` (GET only): every endpoint whose required params have a default, through `--host` (default: the schema
+  host) with `--cookie` / `$PSD2UI_COOKIE` (never written anywhere); trimmed samples in `samples/<path>.json` and
+  mismatches vs the schema (null where not nullable, missing required, extra fields, empty lists).
+
+`verify-api PROJECT --url URL` loads every route (or `--routes`) in Chrome with the cookie on the app origin (calls go
+through the dev proxy) and records every request under the base path: params / body / response validated, 4xx/5xx,
+unknown endpoints, API calls outside the base path, GETs the code issues on load that were not sent (wrong baseUrl,
+dead hook), identical GETs twice in one load, console / page errors, TODOs left. `--actions` (written by the wiring
+agent) runs steps per route: `{"click": sel}`, `{"js": code}`, `{"wait": ms}`, `{"expect": "POST /spin"}` (sent,
+schema-valid, 2xx), `{"expect_refetch": "GET /me/state"}` (refetched after the last expected mutation),
+`{"expect_text": {"selector": s, "changes": true | "equals": v | "contains": v | "equals_field": "GET /me/state spins",
+"attr": "data-x"}}`. Routes run 4 at a time (`--jobs`); exit 1 when a route fails.
+
+Birthday event (21 endpoints, 52 TODO groups, 11 mutations): `api --probe` 1.5 s, 9 GETs probed (1 skipped: needs
+`uid`); `/spin` → `POST /spin` invalidates `/me/state` (spins) and `/history/reward`, `POST /streak/{id}` merges `spins`
+and invalidates `/me/state` for `claimedStreakIds`, `POST /phase1-milestone/claim` appends the returned id. The unwired
+site sends no API call (client baseUrl env unset: `GET /me` expected but not sent on every route); after setting it and
+wiring the spin balance from `/me/state`, `verify-api` passes 4/4 routes, 4/4 action steps, ≈11 s.
+
 ## Speed and regression
 
 - Render cache `<out>/.cache/render`: re-running `assets` renders only new/changed jobs (1STFCM_WEBPHASE3: cold 27 s,
