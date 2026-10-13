@@ -170,7 +170,9 @@ Quà dự đoán 0.12 %, Nhập mã 0.47 %, the three alerts 0.22–0.43 %, ever
    wrong transform or pivot. Smaller transforms stay plain text. spec.md shows `warp=…` / `rotate=… skew=…`.
 6. Lone rectangle / rounded-rectangle shape → CSS box; lone plain vector shape → SVG.
 7. Clipping masks go with their base; adjustment layers above an asset are kept so colours match.
-8. `mapping.json` `split` layers → their own image, even inside a text-less group (dynamic items in artwork).
+8. `mapping.json` `split` layers → their own image, even inside a text-less group (dynamic items in artwork). A
+   clipped layer cannot be cut alone: `{"id": …, "hide_from_base": true}` leaves it out of its base's image instead
+   (e.g. a player portrait over a card, replaced in the app by an API image).
 
 ## Animation
 
