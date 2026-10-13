@@ -74,7 +74,13 @@ If `REQUIREMENT.md` (create-requirement skill) exists in the project root, read 
 
 ```bash
 $P2U extract <design.psd> --out design/<event>
-$P2U assets  <design.psd> --out design/<event> --prefix <event>_
+$P2U assets  <design.psd> --out design/<event> --prefix <event>_ --project .
+```
+
+`--project .` installs the cut images into `public/images` and runs the project's `generate-css` right away, so
+`Base.module.scss` is fresh before mapping and build. Use it for the first cut and for the one re-cut after Step 2.
+
+```bash
 ```
 
 - Photoshop must be installed; the CLI drives it itself and never modifies the user's open document. "Photoshop is
@@ -127,16 +133,21 @@ to React pages (`src/pages/<Component>/`, CSS modules with px2res), cuts the sha
 earlier, never the project's own) and runs `generate-css`. About 20 s for 16 units. It ends with the routes to wire
 and lists units that are not clean (usually a missing font).
 
-**Popups** (`"popups": "frame"`): instead of building each popup, `build` themes the project's own popup styles from
-the design — one managed block `// psd2ui:modal-theme` appended to `src/styles/base/_modal.scss` restyles
-`.ReactModal__Content` (normal frame), `.ReactModal__Content.modal-large` (large frame) and `.swal2-popup` (alert):
-frame image, title position/style, close button, content area, button art. Then each popup's own content is
-generated like a page and placed in the content area: modals → `src/components/Modal/Modal<Name>.tsx` (+ module
-scss) using the existing `<Modal>` (`wrapperClassName="modal-large"` for large, `title`, `haveScroll` for large);
-alerts → `design/<event>/react/alerts/<unit>.md` with the exact `showSuccess/showError/showConfirm(...)` call.
-`design/<event>/popups.md` says which unit each frame came from and which popups do not fit the two frames
-(a different frame size or title style): those keep their content relative to the frame centre — check them. Never
-hand-edit the `psd2ui:modal-theme` block (re-run `build`).
+**Popups** (`"popups": "frame"`): `build` does not write new popup CSS. It edits the **existing** rules of
+`src/styles/base/_modal.scss` in place — `.ReactModal__Content` (normal frame), its `&.modal-large` (only what
+differs) and `.swal2-popup` (alert), with their existing children (`.modal-description`, `.modal-content`,
+`.modal-button button`, `.close`, `.swal2-title`, `.swal2-html-container`, `.swal2-actions`, `.swal2-close`): frame
+size and image, `padding` = the content area, title style, close and button art. No appended block, no new selector
+chains like `.ReactModal__Content .modal-description .modal-title`, no per-popup global blocks; a re-run is a no-op
+when nothing changed. Each popup's own content is generated like a page, in plain CSS-module classes (no
+`:global(...)`), texts as `<div>` so the base tag rules (`p`, `span`, `h2`) never reach them:
+modals → `src/components/Modal/Modal<Name>.tsx` + `Modal<Name>.module.scss` on the existing `<Modal>`
+(`wrapperClassName="modal-large"`, `title`, `confirmText`, `haveScroll` for large); alerts →
+`src/components/Alert/<Name>.ts` + `<Name>.module.scss` exporting `<name>Html()` built from module classes, with the
+exact `showSuccess/showError/showConfirm('', {…})` call in its doc comment. `design/<event>/popups.md` lists popups
+that do not fit the two frames (their own title/tabs above the content area): the feature worker adapts those inside
+the popup's module — never by adding rules to `_modal.scss`. Never hand-edit the declarations psd2ui owns in
+`_modal.scss` (re-run `build`). `install` keeps existing Modal/Alert files unless `--force`.
 
 ## Step 4 — Main agent: shared wiring (~2 min)
 
@@ -168,10 +179,12 @@ section, the rules below, and this loop:
    `{"route": "/milestone", "steps": [{"js": "window.__debug.ribbonTo('g2')"}]}` (`js` steps should be idempotent:
    "go to state X").
 3. **Popups of the feature**: buttons that open a modal set its store flag (`updateState('modal<Name>Status', true)`);
-   actions that show an alert paste the call from `design/<event>/react/alerts/<unit>.md` and replace the sample
-   `customHtml` / items with the hardcoded data. Rules/history content: hardcoded or from the existing params, with a
-   TODO. Add `units[<popup>].open` (`{"js": "…set the flag / call show…"}`) when its trigger cannot be clicked
-   directly (date-gated, after a game). Do not restyle the modal frame: it comes from the theme.
+   actions that show an alert import `<name>Html()` from `src/components/Alert/<Name>.ts` and call
+   `showSuccess/showError/showConfirm` exactly as its doc comment says; to show data, add parameters to the builder
+   and keep its `style[...]` classes. Never write raw `class="..."` strings, `customClass`-scoped global CSS or
+   `:global(...)`. Rules/history content: hardcoded or from the existing params, with a TODO. Add
+   `units[<popup>].open` (`{"js": "…set the flag / call show…"}`) when its trigger cannot be clicked directly
+   (date-gated, after a game). Do not restyle the modal frame: it comes from `_modal.scss`.
 4. `npx tsc --noEmit`, then **verify its own units** as soon as they build:
 
 ```bash

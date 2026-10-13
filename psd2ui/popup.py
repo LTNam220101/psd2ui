@@ -6,12 +6,15 @@ design and each popup only gets its content:
 
   - frames: for each class (large / normal modal, alert) the most representative unit gives the frame panel (its
     image, ignoring a full-stage dim layer), the title (topmost text in the top band: position + text style), the
-    close button, the action button and the content area (union of what the other popups of the class put there)
-  - theme: one managed `// psd2ui:modal-theme` block appended to src/styles/base/_modal.scss restyles
-    `.ReactModal__Content` (normal), `.ReactModal__Content.modal-large` and `.swal2-popup` (alert) with them
-  - content: everything else of a popup, laid out by the page draft (draft.Draft) relative to the content area ->
-    `Modal<Name>.tsx` + `.module.scss` on the project's <Modal>, or a showSuccess/showError/showConfirm call whose
-    customHtml is styled by a small `// psd2ui:<unit>` block
+    close button, the action button (+ its label) and the content area (union of what the popups of the class put
+    there, inside the frame)
+  - theme: edits of the project's own popup rules in src/styles/base/_modal.scss (`theme_rules`, applied by
+    psd2ui.scss in place): `.ReactModal__Content` (normal), its `&.modal-large` (what differs) and the `.swal2-popup`
+    block, laid out as the base's flex column (padding = content-area insets, the title first in flow, close and
+    button at their PSD boxes)
+  - content: everything else of a popup, laid out by the page draft (draft.Draft, texts as <div>) relative to the
+    content area -> `Modal<Name>.tsx` + `.module.scss` on the project's <Modal>, or src/components/Alert/<Name>.ts
+    (customHtml builder with module classes) + `.module.scss` for a showSuccess/showError/showConfirm call
 
 `prepare` writes <out>/popups.json (the theme + one plan per popup unit, read by layout/react/verify) and
 <out>/popups.md (what was chosen and why).
@@ -27,7 +30,6 @@ from pathlib import Path
 from . import draft as D
 from . import fonts
 from . import psd as P
-from .react import POPUP_AREA as AREA
 from .react import POPUP_BODY as BODY
 from .react import POPUP_THEME_CLASSES as THEME_CLASSES
 
@@ -35,11 +37,11 @@ MODES = ("frame", "manual")
 SIZES = ("large", "normal")
 CLOSE_NAME, BUTTON_NAME = "popup_close", "popup_button"
 PLAN_FILE, REPORT_FILE = "popups.json", "popups.md"
-THEME_BLOCK = "modal-theme"
+THEME_BLOCK = "modal-theme"  # the appended theme block of earlier versions, removed on install
 MODAL_ROOT = ".ReactModal__Content"
-ALERT_ROOT = ".swal2-container .swal2-popup.popup-alert"
-# BODY: root of a popup's own content; AREA: wrapper class of a modal whose content does not fit the class content
-# area; THEME_CLASSES: classes of the popup components and the theme, never used for content
+ALERT_ROOT = ".swal2-popup"  # wherever the project nests it (.swal2-container.swal2-center .swal2-popup)
+# BODY: root of a popup's own content; THEME_CLASSES: classes of the popup components, never used for content
+SKELETON = "psd2ui popup skeleton 2: base popup rules edited in place, content in module classes"
 
 _CLOSE = re.compile(r"^(?:x|btn x|icon x|nut x)$|\b(?:close|dong|exit|thoat)\b")
 _BUTTON = re.compile(r"\b(?:btn|button|nut)\b")
@@ -229,11 +231,19 @@ def parts(manifest: dict, splits: dict[int, str | None]) -> dict:
         res["button_image"] = max((n for n in inner if n["type"] == "image"), key=lambda n: _area(n["box"]),
                                   default=None)
         res["button_text"] = next((n for n in inner if n["type"] == "text"), None)
+        if res["button_text"] is None and btn["type"] == "image":  # a label drawn over the cut button art
+            bx, by, bw, bh = btn["box"]
+            res["button_text"] = next((n for n, _ in nodes if n["type"] == "text" and n.get("box")
+                                       and bx <= n["box"][0] + n["box"][2] / 2 <= bx + bw
+                                       and by <= n["box"][1] + n["box"][3] / 2 <= by + bh
+                                       and n["box"][2] <= bw and n["box"][3] <= bh), None)
     in_btn = {n["id"] for n, _ in _walk([btn])} if btn is not None else set()
+    if res["button_text"] is not None:
+        in_btn.add(res["button_text"]["id"])
     texts = [n for n, _ in nodes if n["type"] == "text" and n.get("box") and n["id"] not in in_btn
              and py - 0.05 * ph <= n["box"][1] <= py + 0.3 * ph]
     res["title"] = min(texts, key=lambda n: (n["box"][1], -float(n["css"]["font-size"].rstrip("px"))), default=None)
-    drop = {n["id"] for n in [pan, *dims, close, btn] if n is not None}
+    drop = {n["id"] for n in [pan, *dims, close, btn, res["button_text"]] if n is not None}
     res["content"] = prune(tree, drop)  # the title is removed later, only when the theme shows it
     return res
 
@@ -269,9 +279,9 @@ def _title_theme(n: dict, pan_box, font_table: dict) -> dict:
     t = {"text": n["content"], "box": [round(left - px, 2), round(lb[1] - py, 2), pw, round(lb[3], 2)],
          "css": {**_title_style(n, font_table), "white-space": extra.get("white-space", "pre")},
          "font_postscript": n["font_postscript"], "lines": len(n["content"].split("\n")), "frame_w": pw}
-    if n.get("transform"):
+    if n.get("transform"):  # ink centre the PSD transform turns around, in frame px
         ox, oy = n["transform"]["origin"]
-        t["css"]["transform-origin"] = f"{D._px(ox - left)} {D._px(oy - lb[1])}"
+        t["origin"] = [round(ox - px, 2), round(oy - py, 2)]
     return t
 
 
@@ -364,10 +374,11 @@ def prepare(out: Path, mp: dict, font_table: dict, log=print) -> dict | None:
              "close": {"id": r["close"]["id"], "file": r["close"]["file"], "box": _rel(r["close"]["box"], pb)}
              if r["close"] else None,
              "button": None}
-        bi = r["button_image"]
+        bi, bt = r["button_image"], r["button_text"]
         if bi is not None:
             t["button"] = {"id": bi["id"], "file": bi["file"], "box": _rel(bi["box"], pb),
-                           "label": _title_style(r["button_text"], font_table) if r["button_text"] else None}
+                           "label": _title_style(bt, font_table) if bt else None,
+                           "label_box": _rel(D.line_box(bt, font_table)[0], pb) if bt else None}
         # content area: union of the content of the class's popups whose title is the theme title
         boxes, src = [], []
         for u in members[c] or [rep]:  # a look-alike class's representative only lends its content box
@@ -386,20 +397,27 @@ def prepare(out: Path, mp: dict, font_table: dict, log=print) -> dict | None:
             bottom = t["button"]["box"][1] if t["button"] else 0.9 * pb[3]
             area = [0.08 * pb[2], top + 0.03 * pb[3], 0.84 * pb[2], max(bottom - top - 0.06 * pb[3], 0.2 * pb[3])]
             t["area_from"] = "default insets (no popup of this class has content)"
-        t["area"] = [round(v, 2) for v in area]
+        # the content area is the frame's padding box: inside the frame, below the title
+        x0, y0 = max(0.0, area[0]), max(0.0, area[1])
+        x1, y1 = min(pb[2], area[0] + area[2]), min(pb[3], area[1] + area[3])
+        if t["title"]:
+            y0 = max(y0, t["title"]["box"][1])
+        t["area"] = [round(v, 2) for v in (x0, y0, max(x1 - x0, 1.0), max(y1 - y0, 1.0))]
         theme[c] = t
+        area = t["area"]
         for u in members[c]:
             p = plans[u]
             own = p.pop("own_area")
-            fits = own is None or all((own[0] >= area[0] - 2, own[1] >= area[1] - 2,
-                                       own[0] + own[2] <= area[0] + area[2] + 2, own[1] + own[3] <= area[1] + area[3] + 2))
-            p["area"] = t["area"] if fits else own
-            p["area_override"] = not fits
-            if not fits:
-                p["notes"].append(f"content {own} does not fit the {c} content area {t['area']}: own area")
+            p["area"] = area
+            p["outside"] = bool(own) and not all((own[0] >= area[0] - 2, own[1] >= area[1] - 2,
+                                                  own[0] + own[2] <= area[0] + area[2] + 2,
+                                                  own[1] + own[3] <= area[1] + area[3] + 2))
+            if p["outside"]:
+                p["notes"].append(f"content {own} goes beyond the {c} content area {area}: placed relative to it "
+                                  "anyway (it may be clipped or overlap the frame) — adapt this popup by hand")
             pbu = pp[u]["panel"]["box"]
-            p["origin"] = [round(pbu[0] + pbu[2] / 2 - pb[2] / 2 + p["area"][0], 2),
-                           round(pbu[1] + pbu[3] / 2 - pb[3] / 2 + p["area"][1], 2)]
+            p["origin"] = [round(pbu[0] + pbu[2] / 2 - pb[2] / 2 + area[0], 2),
+                           round(pbu[1] + pbu[3] / 2 - pb[3] / 2 + area[1], 2)]
     for u in pops:
         if u not in plans:
             plans[u] = {"class": None, "role": roles[u], "notes": ["no frame image: built as a page draft"]}
@@ -427,8 +445,10 @@ def _unit_plan(u: str, manifest: dict, p: dict, t: dict, c: str, role: str, mp: 
         notes.append("no close button found: hidden (hideCloseButton / canClose false)")
     if p["button"] is not None:
         bi, bt = p["button_image"], p["button_text"]
+        ids = [n["id"] for n, _ in _walk([p["button"]])] + ([bt["id"]] if bt and bt["id"] not in
+                                                            {n["id"] for n, _ in _walk([p["button"]])} else [])
         plan["button"] = {"id": p["button"]["id"], "file": bi["file"] if bi else None,
-                          "text": bt["content"] if bt else None, "ids": [n["id"] for n, _ in _walk([p["button"]])]}
+                          "text": bt["content"] if bt else None, "ids": ids}
         if t["button"] is None:
             notes.append("has a button but the theme frame has none")
         elif bool(bt) != bool(t["button"]["label"]):
@@ -455,8 +475,8 @@ def _unit_plan(u: str, manifest: dict, p: dict, t: dict, c: str, role: str, mp: 
 
 def report(data: dict) -> str:
     lines = ["# Popup frames (psd2ui popups: frame)", "",
-             "The project's popup styles are themed from these frames (`// psd2ui:modal-theme` in "
-             "src/styles/base/_modal.scss); each popup only builds its content inside the content area.", ""]
+             "The project's popup rules in src/styles/base/_modal.scss are restyled from these frames (declarations "
+             "edited in place); each popup only builds its content inside the content area.", ""]
     names = {"large": "`.ReactModal__Content.modal-large`", "normal": "`.ReactModal__Content`",
              "alert": "`.swal2-popup` (alerts)"}
     for c, t in data["theme"].items():
@@ -484,7 +504,7 @@ def report(data: dict) -> str:
         title = "-" if ti is None else (f"{ti['text']!r} (theme)" if ti["themed"] else f"{ti['text']!r} in content: {ti['why']}")
         lines.append(f"| {u} | {p['class']}{' (rep)' if p['rep'] else ''} | {title} | {'yes' if p['close'] else '-'} | "
                      f"{'yes' if p['button'] else '-'} | {p['count']} element(s)"
-                     f"{', own area' if p['area_override'] else ''} | {'; '.join(p['notes'])} |")
+                     f"{', beyond the content area' if p.get('outside') else ''} | {'; '.join(p['notes'])} |")
     if data.get("guessed_sizes"):
         lines += ["", "Sizes guessed (no `size` in mapping.json): "
                   + "; ".join(f"{u}: {s} ({w})" for u, (s, w) in data["guessed_sizes"].items())]
@@ -496,15 +516,10 @@ def load(out: Path) -> dict | None:
     return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
 
 
-# ------------------------------------------------------------------------------------------- theme CSS
+# ------------------------------------------------------------------------------------------- theme: base rule edits
 
 def _px(v: float) -> str:
-    return D._px(v)
-
-
-def _place(box, extra: dict | None = None) -> dict:
-    return {"position": "absolute", "left": _px(box[0]), "top": _px(box[1]), "width": _px(box[2]),
-            "height": _px(box[3]), "margin": "0", **(extra or {})}
+    return "0" if abs(v) < 0.005 else D._px(v)
 
 
 def _bg(file: str) -> str:
@@ -512,157 +527,194 @@ def _bg(file: str) -> str:
 
 
 def _rule(sel: str, decls: dict) -> str:
-    return f"{sel} {{ " + " ".join(f"{k}: {v};" for k, v in decls.items()) + " }"
+    return f"{sel} {{ " + " ".join(f"{k}: {v};" for k, v in decls.items() if v is not None) + " }"
 
 
-def _text_decls(css: dict) -> dict:
-    out = {"padding": "0", "text-align": "center", "text-transform": "none", **css}
-    if not any(k.startswith("background") for k in css):
-        out["background"] = "none"
-    out.setdefault("transform", "none")
+def _text(css: dict) -> dict:
+    """A text style that replaces the base one: every property the base titles set gets the design value or goes."""
+    return {"font-family": css.get("font-family"), "font-weight": css.get("font-weight"),
+            "font-size": css.get("font-size"), "line-height": css.get("line-height"), "color": css.get("color"),
+            "font-style": css.get("font-style", "normal"), "text-transform": css.get("text-transform", "none"),
+            "letter-spacing": css.get("letter-spacing"), "text-shadow": css.get("text-shadow"),
+            "-webkit-text-stroke": css.get("-webkit-text-stroke"), "text-align": "center"}
+
+
+def _label_decls(b: dict) -> dict:
+    """The button art on the base button rule; an HTML label is centred where the PSD draws it (padding shift)."""
+    bx, by, bw, bh = b["box"]
+    d = {"display": "flex", "align-items": "center", "justify-content": "center", "box-sizing": "border-box",
+         "width": "100%", "height": "100%", "min-width": "0", "margin": "0", "border": "none", "border-radius": "0",
+         "background": _bg(b["file"])}  # explicit resets: the project may style the button elsewhere (_buttons.scss)
+    if not b["label"]:  # the label is part of the art
+        return {**d, "padding": "0", "font-size": "0"}
+    lx, ly, lw, lh = b["label_box"]
+    sx, sy = (lx + lw / 2 - bx) - bw / 2, (ly + lh / 2 - by) - bh / 2
+    pad = f"{_px(max(2 * sy, 0))} {_px(max(-2 * sx, 0))} {_px(max(-2 * sy, 0))} {_px(max(2 * sx, 0))}"
+    return {**d, "padding": pad, **{k: v for k, v in _text(b["label"]).items()}, "white-space": "nowrap"}
+
+
+def _elements(t: dict, alert: bool) -> dict[str, dict]:
+    """Declarations (CSS px; None = delete) per element of one frame class, for the projects' flex-column popups:
+    the frame's padding is the content area's insets, the title is the first flow element (its margin-bottom is
+    the gap to the content area), close and button sit at their PSD boxes."""
+    W, H = t["frame"]["box"][2:]
+    ax, ay, aw, ah = t["area"]
+    ti = t["title"]
+    pt = ti["box"][1] if ti else ay
+    pl, pr, pb = ax, W - ax - aw, H - ay - ah
+    out: dict[str, dict] = {}
+    sticks_out = any(o and (o["box"][0] < 0 or o["box"][1] < 0 or o["box"][0] + o["box"][2] > W
+                            or o["box"][1] + o["box"][3] > H) for o in (t["close"], t["button"]))
+    ox, oy = t["frame"]["offset"]
+    out["frame"] = {"left": _px(ox) if abs(ox) >= 0.5 else None, "top": _px(oy) if abs(oy) >= 0.5 else None,
+                    "width": _px(W), "height": _px(H), "min-height": None, "max-width": None,
+                    "padding": f"{_px(pt)} {_px(pr)} {_px(pb)} {_px(pl)}", "background": _bg(t["frame"]["file"]),
+                    "border": None, "border-radius": None, "gap": None,
+                    **({"overflow": "visible"} if sticks_out else {})}
+    if not alert:
+        out["frame"] = {"position": "relative", **out["frame"]}
+    if ti:
+        lh = ti["box"][3]
+        c = ti["box"][0] + ti["box"][2] / 2
+        ml = 2 * (c - (pl + W - pr) / 2)  # centre the title like the PSD (the padding box may be off-centre)
+        css = ti["css"]
+        wrap = {"position": None, "top": None, "left": None, "right": None, "bottom": None, "width": None,
+                "align-self": "stretch", "height": _px(lh), "margin": f"0 0 {_px(ay - pt - lh)} {_px(ml)}",
+                "padding": "0" if alert else None, "background": None, "border-radius": None}
+        text = {**_text(css), "height": _px(lh), "white-space": "nowrap", "transform": css.get("transform"),
+                "transform-origin": None}
+        if ti.get("origin") and css.get("transform"):
+            text["transform-origin"] = f"{_px(ti['origin'][0] - pl - ml)} {_px(ti['origin'][1] - pt)}"
+        out["title"], out["title_text"] = wrap, text
+    content = {"flex": "1", "min-height": "0", "padding": "0"}
+    out["content"] = {**content, "margin": "0"} if alert else {**content, "position": "relative"}
+    if t["button"]:
+        bx, by, bw, bh = t["button"]["box"]
+        out["button_row"] = {"position": "absolute", "left": _px(bx), "top": _px(by), "right": None, "bottom": None,
+                             "width": _px(bw), "height": _px(bh), "margin": "0", "padding": None}
+        out["button"] = {**_label_decls(t["button"]), **({"box-shadow": "none"} if alert else {})}
+    if t["close"]:
+        cx, cy, cw, ch = t["close"]["box"]
+        out["close"] = {"position": "absolute", "top": _px(cy), "right": _px(W - cx - cw), "left": None,
+                        "bottom": None, "width": _px(cw), "height": _px(ch), "background": _bg(t["close"]["file"]),
+                        **({"font-size": "0"} if alert else {})}
     return out
 
 
-def _button_decls(b: dict, alert: bool) -> dict:
-    d = {"display": "block", "width": "100%", "height": "100%", "min-width": "0", "margin": "0", "padding": "0",
-         "border": "0", "border-radius": "0", "box-shadow": "none" + (" !important" if alert else ""),
-         "background": _bg(b["file"]), "cursor": "pointer"}
-    if b["label"]:
-        d.update({**b["label"], "line-height": _px(b["box"][3]), "text-align": "center"})
-    else:  # the label is part of the art: keep the button text for accessibility only
-        d.update({"font-size": "0", "color": "transparent"})
-    return d
+_MODAL_PATHS = {"frame": [], "title": [".modal-description"], "title_text": [".modal-description", "?.modal-title"],
+                "content": [".modal-content"], "button_row": [".modal-button"], "button": [".modal-button", "button"],
+                "close": [".close"]}
+_ALERT_PATHS = {"frame": [], "title": [".swal2-title"], "title_text": [".swal2-title"],
+                "content": [".swal2-html-container"], "button_row": [".swal2-actions"],
+                "button": [".swal2-actions", ".swal2-confirm"], "close": [".swal2-close"]}
 
 
-def _close_decls(c: dict, alert: bool) -> dict:
-    return _place(c["box"], {"right": "auto", "bottom": "auto", "padding": "0", "border": "0", "border-radius": "0",
-                             "background": _bg(c["file"]), "font-size": "0", "color": "transparent",
-                             "text-indent": "-9999px", "overflow": "hidden", "opacity": "1",
-                             "box-shadow": "none" + (" !important" if alert else ""), "z-index": "9",
-                             "cursor": "pointer"})
+def theme_rules(theme: dict) -> list[dict]:
+    """The theme as edits of the project's own popup rules ({"path", "decls", "create"}; psd2ui.scss.Rule):
+    `.ReactModal__Content` and its `.modal-description` / `.modal-content` / `.modal-button button` / `.close` for
+    the normal frame, `&.modal-large` with only what differs for the large one, the `.swal2-popup` block (wherever
+    the project nests it) and its `.swal2-title` / `.swal2-html-container` / `.swal2-actions .swal2-confirm` /
+    `.swal2-close` for alerts."""
+    rules: list[dict] = []
+    normal = _elements(theme["normal"], False) if theme.get("normal") else {}
+    for key, decls in normal.items():
+        rules.append({"path": [MODAL_ROOT, *_MODAL_PATHS[key]], "decls": decls, "create": True})
+    if theme.get("large"):
+        large = _elements(theme["large"], False)
+        for key, decls in large.items():
+            base = normal.get(key, {})
+            diff = {k: (None if base.get(k) == v else v) for k, v in decls.items()}
+            rules.append({"path": [MODAL_ROOT, "&.modal-large", *_MODAL_PATHS[key]], "decls": diff, "create": True})
+        if large.get("title_text"):  # e.g. `&.modal-large { .modal-title { margin-top } }` would move the title
+            rules.append({"path": [MODAL_ROOT, "&.modal-large", ".modal-title"], "decls": {"margin": None},
+                          "create": False})
+    if theme.get("alert"):
+        for key, decls in _elements(theme["alert"], True).items():
+            if key == "title_text":  # one element: merged into the title rule
+                continue
+            if key == "title":
+                decls = {**decls, **_elements(theme["alert"], True)["title_text"]}
+            rules.append({"path": [ALERT_ROOT, *_ALERT_PATHS[key]], "decls": decls, "create": True})
+    return rules
 
 
-def _frame_decls(t: dict, alert: bool) -> dict:
-    f = t["frame"]
-    imp = " !important" if alert else ""  # sweetalert2: display (inline style), padding and shadow are !important
-    return {"position": "relative", "left": _px(f["offset"][0]), "top": _px(f["offset"][1]),
-            "width": _px(f["box"][2]), "height": _px(f["box"][3]), "min-height": "0", "max-width": "none",
-            "padding": "0" + imp, "border": "0", "border-radius": "0", "box-shadow": "none !important",
-            "background": _bg(f["file"]), "overflow": "visible", "display": "block" + imp, "gap": "0"}
+_PREVIEW_BASE = {  # what the projects' base popup rules (+ sweetalert2.css) provide, for the layout preview
+    MODAL_ROOT: {"display": "flex", "flex-direction": "column", "box-sizing": "border-box", "margin": "auto"},
+    f"{MODAL_ROOT} .modal-button": {"display": "flex", "justify-content": "center", "align-items": "center"},
+    f"{MODAL_ROOT} .close": {"display": "block", "z-index": "9"},
+    ALERT_ROOT: {"display": "flex", "flex-direction": "column", "align-items": "center", "position": "relative",
+                 "box-sizing": "border-box"},
+    f"{ALERT_ROOT} .swal2-title": {"display": "flex", "justify-content": "center", "align-items": "center"},
+    f"{ALERT_ROOT} .swal2-html-container": {"width": "100%"},
+    f"{ALERT_ROOT} .swal2-actions": {"display": "flex", "justify-content": "center", "align-items": "center"},
+    f"{ALERT_ROOT} .swal2-close": {"display": "block", "border": "0"},
+}
 
 
-def theme_css(theme: dict) -> str:
-    """The theme as plain CSS in PSD px (react turns it into the px2res SCSS block). Selectors are as specific as
-    the projects' base rules (`.ReactModal__Content .x`, `.swal2-container.swal2-center .swal2-popup .x`) and come
-    later, so they win without !important except where the base or sweetalert2 use it."""
-    rules: list[str] = []
-    for c in ("normal", "large"):
-        t = theme.get(c)
-        if not t:
+def _selector(path: list[str]) -> str:
+    sel = ""
+    for step in path:
+        if step.startswith("?"):
             continue
-        r = MODAL_ROOT + (".modal-large" if c == "large" else "")
-        rules.append(_rule(r, {**_frame_decls(t, False), "margin": "auto"}))
-        if t["title"]:
-            tb = t["title"]["box"]
-            rules.append(_rule(f"{r} .modal-description", _place(tb, {"padding": "0", "background": "none",
-                                                                        "transform": "none"})))
-            rules.append(_rule(f"{r} .modal-description .modal-title",
-                               {"margin": "0", "height": _px(tb[3]), **_text_decls(t["title"]["css"])}))
-        rules.append(_rule(f"{r} .modal-content", _place(t["area"], {"padding": "0", "flex": "none",
-                                                                     "display": "block", "overflow": "visible",
-                                                                     "border": "0"})))
-        rules.append(_rule(f"{r} .modal-content .modal-scrollbar", {"width": "100%", "height": "100%"}))
-        if t["button"]:
-            rules.append(_rule(f"{r} .modal-button", _place(t["button"]["box"], {"padding": "0", "display": "block",
-                                                                                 "gap": "0"})))
-            rules.append(_rule(f"{r} .modal-button .modal-button-confirm", _button_decls(t["button"], False)))
-            rules.append(_rule(f"{r} .modal-button .modal-button-cancel", {"display": "none"}))
-        if t["close"]:
-            rules.append(_rule(f"{r} .close", _close_decls(t["close"], False)))
-    t = theme.get("alert")
-    if t:
-        a = ALERT_ROOT
-        rules.append(_rule(a, {**_frame_decls(t, True), "color": "inherit"}))
-        if t["title"]:
-            tb = t["title"]["box"]
-            rules.append(_rule(f"{a} .swal2-title", _place(tb, {"max-width": "none", "border-radius": "0",
-                                                                **_text_decls(t["title"]["css"])})))
-        rules.append(_rule(f"{a} .swal2-html-container",
-                           {**_place(t["area"]), "height": _px(t["area"][3]) + " !important", "padding": "0",
-                            "flex": "none", "overflow": "visible !important", "text-align": "left",
-                            "line-height": "normal", "word-break": "normal", "overflow-wrap": "normal"}))
-        rules.append(_rule(f"{a} .swal2-html-container .popup-alert__message:empty", {"display": "none"}))
-        if t["button"]:
-            rules.append(_rule(f"{a} .swal2-actions", _place(t["button"]["box"], {"padding": "0", "gap": "0",
-                                                                                  "bottom": "auto",
-                                                                                  "justify-content": "center"})))
-            rules.append(_rule(f"{a} .swal2-actions .swal2-confirm", _button_decls(t["button"], True)))
-        if t["close"]:
-            rules.append(_rule(f"{a} .swal2-close", {**_close_decls(t["close"], True), "transform": "none"}))
-    return "\n".join(rules)
+        sel += step[1:] if step.startswith("&") else (" " + step if sel else step)
+    return sel
 
 
 def preview_css(theme: dict, size) -> str:
-    """theme.css of a popup preview: the stage centres the popup like the overlay does in the app."""
+    """theme.css of a popup preview: the base popup layout plus the theme edits as flat rules, the stage centring
+    the popup like the overlay does in the app."""
     stage = _rule(".stage", {"position": "relative", "width": _px(size[0]), "height": _px(size[1]),
                              "overflow": "hidden", "display": "flex", "align-items": "center",
                              "justify-content": "center"})
-    return stage + "\n" + theme_css(theme) + "\n"
+    rules = [stage, *(_rule(s, d) for s, d in _PREVIEW_BASE.items())]
+    rules += [_rule(_selector(r["path"]), r["decls"]) for r in theme_rules(theme) if r["create"]]
+    return "\n".join(rules) + "\n"
 
 
 # ------------------------------------------------------------------------------------------- per popup draft
 
 def draft(manifest: dict, plan: dict, theme: dict, mp: dict, unit: str, font_table: dict) -> tuple[str, str, list[str]]:
     """Layout round of a popup: the DOM the project's <Modal> / showMessage render (styled by theme.css) with the
-    popup's own content in `.popup-body`, laid out by the page draft relative to the content area."""
+    popup's own content in `.popup-body`, laid out by the page draft relative to the content area. Texts are <div>s
+    so the base tag rules (`.ReactModal__Content p`, `.modal-content span`, `h2`) never apply to them."""
     role, slug, atype = info(unit, mp)
-    d = D.Draft(manifest, font_table, mp, unit)
-    d.used |= {c.lower() for c in THEME_CLASSES} | {BODY, AREA}
+    d = D.Draft(manifest, font_table, mp, unit, text_tag="div")
+    d.used |= {c.lower() for c in THEME_CLASSES} | {BODY}
     nodes = prune(manifest["tree"], set(plan["exclude"]))
     ox, oy = plan["origin"]
     aw, ah = plan["area"][2:]
     body = d.emit(nodes, ox, oy, 4)
     css = [*d.keyframes.values(), _rule(f".{BODY}", {"position": "relative", "width": _px(aw), "height": _px(ah)}),
            *d.css]
-    if plan["area_override"]:
-        if role == "modal":
-            sel = f".ReactModal__Overlay {MODAL_ROOT}.{AREA} .modal-content"
-            css.append(_rule(sel, {"left": _px(plan["area"][0]), "top": _px(plan["area"][1]),
-                                   "width": _px(aw), "height": _px(ah)}))
-        else:
-            sel = f".swal2-container .swal2-popup.popup-alert.popup-{slug} .swal2-html-container"
-            css.append(_rule(sel, {"left": _px(plan["area"][0]), "top": _px(plan["area"][1]),
-                                   "width": _px(aw), "height": _px(ah) + " !important"}))
     t = theme[plan["class"]]
     title = plan["title"]["text"] if plan["title"] and plan["title"]["themed"] else None
     title_html = "<br>".join(D._esc(x) for x in title.split("\n")) if title else None
+    label = D._esc(plan["button"]["text"] or "") if plan["button"] else ""
     inner = [f'      <div class="{BODY}">', *body, "      </div>"]
     if role == "modal":
-        cls = " ".join(["ReactModal__Content"] + (["modal-large"] if plan["class"] == "large" else [])
-                       + ([AREA] if plan["area_override"] else []))
+        cls = " ".join(["ReactModal__Content"] + (["modal-large"] if plan["class"] == "large" else []))
         html = ['<div class="stage ReactModal__Overlay">', f'  <div class="{cls}">',
                 '    <div class="modal-description">'
                 + (f'<div class="modal-title">{title_html}</div>' if title else "") + "</div>",
                 '    <div class="modal-content">', *[x[2:] for x in inner], "    </div>"]
         if plan["button"] and t["button"]:
-            html.append('    <div class="modal-button"><button class="modal-button-confirm"></button></div>')
+            html.append(f'    <div class="modal-button"><button class="modal-button-confirm">{label}</button></div>')
         if plan["close"] and t["close"]:
             html.append('    <a class="close"></a>')
         html += ["  </div>", "</div>"]
     else:
         html = ['<div class="stage swal2-container">',
-                f'  <div class="swal2-popup swal2-modal popup-alert popup-{atype} popup-{slug}">']
+                f'  <div class="swal2-popup swal2-modal popup-alert popup-{atype}">']
         if plan["close"] and t["close"]:
             html.append('    <button class="swal2-close"></button>')
         if title:
             html.append(f'    <h2 class="swal2-title"><span>{title_html}</span></h2>')
         html += ['    <div class="swal2-html-container">', *[x[2:] for x in inner], "    </div>"]
         if plan["button"] and t["button"]:
-            label = plan["button"]["text"] or "OK"
             html.append(f'    <div class="swal2-actions"><button class="swal2-confirm swal2-styled">'
-                        f'{D._esc(label)}</button></div>')
+                        f'{label or "OK"}</button></div>')
         html += ["  </div>", "</div>"]
-    return "\n".join(html), "\n".join(css), d.notes
+    return "\n".join([f"<!-- {SKELETON} -->", *html]), "\n".join(css), d.notes
 
 
 def alias_targets(targets, plan: dict, theme: dict):
@@ -686,14 +738,14 @@ def alias_targets(targets, plan: dict, theme: dict):
 def prompt_section(role: str, plan: dict, out: Path) -> str:
     where = ".modal-content" if role == "modal" else ".swal2-html-container"
     return (f"\nPopup (frame mode) — overrides the general rules above where they differ:\n"
-            f"- The frame, title, close and action button come from the shared popup theme (`{out / REPORT_FILE}`, "
-            f"`theme.css` next to the preview), built from the {plan['class']} frame. Keep the generated skeleton "
-            f"(the DOM the project's {'<Modal>' if role == 'modal' else 'showMessage (sweetalert2)'} renders) "
-            "unchanged and do not restyle its classes.\n"
-            f"- Only the content is yours: everything inside `.{BODY}` (in {where}), styled by rules on `.{BODY}` "
-            f"and its own classes. Positions are relative to the content area {plan['area']} (frame px).\n"
+            f"- The frame, title, close and action button come from the project's popup rules, restyled from the "
+            f"{plan['class']} frame (`{out / REPORT_FILE}`, `theme.css` next to the preview). Keep the generated "
+            f"skeleton (the DOM the project's {'<Modal>' if role == 'modal' else 'showMessage (sweetalert2)'} "
+            "renders) unchanged and do not restyle its classes.\n"
+            f"- Only the content is yours: everything inside `.{BODY}` (in {where}), styled by single-class rules "
+            f"(they become a CSS module). Texts stay <div>s (the base styles p/span/h2/li inside popups). Positions "
+            f"are relative to the content area {plan['area']} (frame px).\n"
             "- A full-screen dim layer is the overlay: do not build it.\n")
-
 
 # ------------------------------------------------------------------------------------------- install
 
@@ -719,6 +771,21 @@ def remove_block(scss: Path, unit: str) -> bool:
         return False
     scss.write_text(new, encoding="utf-8")
     return True
+
+
+def apply_theme(path: Path, theme: dict) -> tuple[int, int]:
+    """Edit the project's popup rules in `path` (react/modal_theme.json: {"stage", "rules"}) in place. Returns
+    (declarations changed, nested rules created); (0, 0) on a re-run."""
+    from . import scss
+    from .react import scss_decl
+    w, h = theme["stage"]
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    rules = [scss.Rule(r["path"], r["decls"], r.get("create", True)) for r in theme["rules"]]
+    new, changed, created = scss.apply(text, rules, lambda p, v, imp: scss_decl(p, v, imp, stage_w=w, stage_h=h))
+    if new != text:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(new, encoding="utf-8")
+    return changed, created
 
 
 def modal_dir(project: Path) -> Path:

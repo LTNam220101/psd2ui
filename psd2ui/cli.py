@@ -136,7 +136,19 @@ def cmd_assets(a, spec: dict | None = None, loaded=None):
     if renderer == "psd-tools":
         log("WARNING: psd-tools renderer: assets are approximate (drop shadows, some adjustments); "
             "use Photoshop (--renderer photoshop) for pixel-exact exports")
-    return plan.run(psd_path, psd, spec, out, renderer, a.format, a.prefix, log)
+    res = plan.run(psd_path, psd, spec, out, renderer, a.format, a.prefix, log)
+    project = getattr(a, "project", None)
+    if project:  # images in public/images and Base.module.scss fresh right after the cut, before mapping / build
+        project = Path(project).expanduser()
+        if not (project / "package.json").exists():
+            sys.exit(f"{project} does not look like a project (no package.json)")
+        img_dir = project / "public" / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        kept = install_assets(out, img_dir, project, False)
+        if kept:
+            log(f"kept the project's own version of: {', '.join(kept)}")
+        generate_css(project)
+    return res
 
 
 def cmd_map(a) -> dict | None:
@@ -244,7 +256,9 @@ def cmd_build(a) -> None:
             log(f"popup {comp} ({p['class']}): add `{flag}?: boolean` to src/store, render <{comp} /> once (e.g. "
                 f"MainLayout), open with updateState('{flag}', true){trig}")
         else:
-            log(f"popup {u} (alert): paste the call from {out}/react/alerts/{u}.md{trig}")
+            comp = component_name(u, {}, mp)
+            log(f"popup {comp} (alert): src/components/Alert/{comp}.ts builds its customHtml; show it with the "
+                f"call in its doc comment{trig}")
     if plans:
         log(f"popup frames and what each popup uses: {out / popup.REPORT_FILE}")
 
@@ -252,8 +266,8 @@ def cmd_build(a) -> None:
 def cmd_react(a) -> list[Path]:
     """Screens/tabs/pages -> react/pages/<Component>/ (CSS module). Popups (frame mode) follow the project
     conventions: modal -> react/modals/Modal<Name>.tsx (<Modal>) + Modal<Name>.module.scss (its content), alert ->
-    react/alerts/<unit>.md (showSuccess/showError/showConfirm call) + react/modal_scss/<unit>.scss (its customHtml);
-    the popup frames -> react/modal_scss/modal-theme.scss. Both blocks go into src/styles/base/_modal.scss."""
+    react/alerts/<Name>.ts (customHtml builder + the showSuccess/showError/showConfirm call) + <Name>.module.scss;
+    the popup frames -> react/modal_theme.json, edits of the project's base popup rules applied by `install`."""
     out = Path(a.out)
     names = dict(n.split("=", 1) for n in (a.name or []))
     mp = M.load(out)
@@ -263,6 +277,9 @@ def cmd_react(a) -> list[Path]:
     header_done = False
     units = build_units(out, a.unit, mp)
     plans = popup.load(out) if any(popup.info(u, mp) for u in units) else None
+    shutil.rmtree(rdir / "modal_scss", ignore_errors=True)  # appended _modal.scss blocks of earlier versions
+    for old in (rdir / "alerts").glob("*.md") if (rdir / "alerts").exists() else []:
+        old.unlink()
     for u in units:
         ldir = out / u / "layout"
         if not (ldir / "layout.html").exists():
@@ -285,12 +302,11 @@ def cmd_react(a) -> list[Path]:
                 tsx, block = react.convert_modal(html, css, comp, u, stage_w=w, stage_h=h)
                 f = rdir / "modals" / f"{comp}.tsx"
                 s = rdir / "modals" / f"{comp}.module.scss"
-                (rdir / "modal_scss" / f"{u}.scss").unlink(missing_ok=True)  # modals have no _modal.scss block
             elif pop:
-                tsx, block = react.convert_alert(html, css, u, pop[2], stage_w=w, stage_h=h,
+                tsx, block = react.convert_alert(html, css, comp, u, pop[2], stage_w=w, stage_h=h,
                                                  trigger=mp.get("units", {}).get(u, {}).get("trigger", ""))
-                f = rdir / "alerts" / f"{u}.md"
-                s = rdir / "modal_scss" / f"{u}.scss"
+                f = rdir / "alerts" / f"{comp}.ts"
+                s = rdir / "alerts" / f"{comp}.module.scss"
             else:
                 manifest = json.loads((out / u / "manifest.json").read_text(encoding="utf-8"))
                 bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
@@ -332,11 +348,11 @@ def cmd_react(a) -> list[Path]:
     if plans and plans["theme"]:
         rep = next(iter(plans["theme"].values()))["rep"]
         w, h = json.loads((out / rep / "manifest.json").read_text(encoding="utf-8"))["size"]
-        s = rdir / "modal_scss" / f"{popup.THEME_BLOCK}.scss"
+        s = rdir / "modal_theme.json"
         s.parent.mkdir(parents=True, exist_ok=True)
-        s.write_text(react.theme_scss(popup.theme_css(plans["theme"]), stage_w=w, stage_h=h, name=popup.THEME_BLOCK),
-                     encoding="utf-8")
-        log(f"popup theme ({', '.join(plans['theme'])}) -> {s} (for src/styles/base/_modal.scss)")
+        s.write_text(json.dumps({"stage": [w, h], "rules": popup.theme_rules(plans["theme"])}, ensure_ascii=False,
+                                indent=1), encoding="utf-8")
+        log(f"popup theme ({', '.join(plans['theme'])}) -> {s} (edits of src/styles/base/_modal.scss, by `install`)")
     if shared_bg:
         blk = rdir / "base_scss" / "background.scss"
         blk.parent.mkdir(parents=True, exist_ok=True)
@@ -457,27 +473,28 @@ def cmd_install(a) -> None:
     mdir = popup.modal_dir(project)
     if (rdir / "modals").exists() and not (mdir / "Modal.tsx").exists():
         log(f"note: no Modal.tsx in {mdir}: the generated modals import it from './Modal'")
-    for f in sorted((rdir / "modals").glob("*")) if (rdir / "modals").exists() else []:
-        dest = mdir / f.name
-        rel = dest.relative_to(project).as_posix()
-        if dest.exists() and not a.force:
-            skipped.append(rel)
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f, dest)
-        if f.suffix == ".tsx":
-            log(f"installed modal {rel} (+ {f.stem}.module.scss)")
+    for kind, dest_dir in (("modals", mdir), ("alerts", project / "src" / "components" / "Alert")):
+        for f in sorted((rdir / kind).glob("*")) if (rdir / kind).exists() else []:
+            dest = dest_dir / f.name
+            rel = dest.relative_to(project).as_posix()
+            if dest.exists() and not a.force:
+                skipped.append(rel)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dest)
+            if f.suffix in (".tsx", ".ts"):
+                log(f"installed {kind[:-1]} {rel} (+ {f.stem}.module.scss)")
     modal_scss = project / "src" / "styles" / "base" / "_modal.scss"
     mp = M.load(out)
-    for u, e in mp.get("units", {}).items():  # popups built by an earlier psd2ui put whole modals in _modal.scss
-        if e.get("role") == "modal" and popup.remove_block(modal_scss, u):
-            log(f"removed the old psd2ui:{u} block from {modal_scss} (modals are themed now)")
-    blocks = sorted((rdir / "modal_scss").glob("*.scss")) if (rdir / "modal_scss").exists() else []
-    for f in sorted(blocks, key=lambda f: f.stem != popup.THEME_BLOCK):  # the theme first, popup blocks after it
-        how = popup.install_block(modal_scss, f.read_text(encoding="utf-8"), f.stem)
-        log(f"{how} psd2ui:{f.stem} block in {modal_scss}")
-    for f in sorted((rdir / "alerts").glob("*.md")) if (rdir / "alerts").exists() else []:
-        log(f"alert {f.stem}: paste the call from {f} where it is triggered")
+    # blocks appended by earlier versions (theme, whole modals, alert content): the theme now edits the base rules
+    for name in [popup.THEME_BLOCK, *(u for u, e in mp.get("units", {}).items() if e.get("role") in ("modal", "alert"))]:
+        if popup.remove_block(modal_scss, name):
+            log(f"removed the appended psd2ui:{name} block from {modal_scss}")
+    theme = rdir / "modal_theme.json"
+    if theme.exists():
+        changed, created = popup.apply_theme(modal_scss, json.loads(theme.read_text(encoding="utf-8")))
+        log(f"popup frames -> {modal_scss}: {changed} declaration(s) changed in the existing popup rules"
+            + (f", {created} nested rule(s) added" if created else "") + ("" if changed or created else " (up to date)"))
     if skipped:
         log(f"kept existing (use --force to overwrite): {', '.join(skipped)}")
     if not getattr(a, "quiet_next", False):
@@ -697,6 +714,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("assets", help="auto cut plan + export")
     psd_args(p)
     asset_args(p)
+    p.add_argument("--project", help="React project: install the cut images into public/images and run its "
+                   "generate-css right away (Base.module.scss fresh before mapping/build)")
     p = sub.add_parser("map", help="requirement <-> design mapping")
     p.add_argument("out")
     model_args(p)

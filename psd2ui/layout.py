@@ -281,8 +281,8 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
         sec = out / manifest["screen"] / "sections"
         img = f"the image `{ref}`" + (f" (zoom crops: `{sec}`)" if manifest["kind"] == "screen" else "")
         task = PROMPT.format(image_ref=img, **fmt)
-        # popups: a round from before frame mode (no .popup-body) is replaced by a new draft
-        stale = pop is not None and rounds and not any('class="popup-body"' in r.read_text(encoding="utf-8")
+        # popups: rounds built for another popup skeleton (before the current frame mode) get a new draft
+        stale = pop is not None and rounds and not any(popup.SKELETON in r.read_text(encoding="utf-8")
                                                        for r in rounds)
         make_draft = draft and (not rounds or stale)
         if make_draft:
@@ -293,7 +293,7 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
                 html, css, notes = D.build(manifest, font_table, mp, unit)
             n0 = int(rounds[-1].stem.split("_")[1]) + 1 if stale else 0
             if stale:
-                log(f"[{unit}] rounds without .popup-body (built before popups: frame): new draft round_{n0}.md")
+                log(f"[{unit}] rounds for an older popup skeleton: new draft round_{n0}.md")
             (ldir / "llm" / f"round_{n0}.md").write_text(f"```html\n{html}\n```\n\n```css\n{css}\n```\n",
                                                      encoding="utf-8")
             for nt in notes:

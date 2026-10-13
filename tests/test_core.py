@@ -912,11 +912,12 @@ def test_popup_theme_from_representatives_with_content_areas(tmp_path):
     assert th["large"]["close"]["box"] == [1540, 10, 80, 80] and th["large"]["button"]["box"] == [550, 830, 500, 100]
     # Lịch sử: same style, 2 px lower -> the theme title; its rows make the large content area
     assert u["ev__hist"]["title"]["themed"] and any("title drawn" in n for n in u["ev__hist"]["notes"])
-    assert th["large"]["area_from"].endswith("ev__hist") and not u["ev__hist"]["area_override"]
+    assert th["large"]["area_from"].endswith("ev__hist") and not u["ev__hist"]["outside"]
     assert u["ev__rules"]["area"] == th["large"]["area"] and u["ev__rules"]["count"] == 0
-    # Danh sách: left-aligned title stays content and its content box gets its own area
+    # Danh sách: its left-aligned title stays content, beyond the class content area: listed, not overridden
     assert not u["ev__list"]["title"]["themed"] and "placed differently" in u["ev__list"]["title"]["why"]
-    assert u["ev__list"]["area_override"] and "t33" not in u["ev__list"]["exclude"]
+    assert u["ev__list"]["outside"] and u["ev__list"]["area"] == th["large"]["area"] and "t33" not in u["ev__list"]["exclude"]
+    assert "adapt this popup by hand" in (tmp_path / popup.REPORT_FILE).read_text()
     # frame / close / button / dim never become content; the frame of another popup is aliased to the theme file
     assert {"panel2", "x2", "btn2", "t23"} <= set(u["ev__hist"]["exclude"])
     texts, regions = popup.alias_targets(([], [{"id": "panel2", "file": "panel2.png", "box": [0, 0, 1, 1]},
@@ -926,6 +927,14 @@ def test_popup_theme_from_representatives_with_content_areas(tmp_path):
     assert (tmp_path / popup.REPORT_FILE).read_text().count("| ev__") == 5
 
 
+def test_popup_button_label_drawn_over_the_cut_button_art_is_the_button_text():
+    tree = [_i("panel", "bg", [300, 200, 1300, 650], "assets/p.png"),
+            _i("btn", "Rectangle 505", [800, 800, 300, 80], "assets/b.png") | {"psd": [9]},
+            _txt("t2", "XÁC NHẬN", [860, 815, 180, 45]), _txt("t3", "Nội dung", [700, 500, 500, 40], "#fff", 30.0)]
+    p = popup.parts({"size": [1920, 1080], "tree": tree}, {9: "popup_button"})
+    assert p["button_text"]["id"] == "t2" and [n["id"] for n in p["content"]] == ["t3"]
+
+
 def test_popup_content_keeps_its_place_relative_to_the_frame_centre(tmp_path):
     _, data = _popup_design(tmp_path)
     a = data["units"]["ev__ok"]
@@ -933,54 +942,163 @@ def test_popup_content_keeps_its_place_relative_to_the_frame_centre(tmp_path):
     assert a["area"][:2] == [440.0, 180.0] and a["origin"] == [700.0, 360.0]
 
 
-def test_popup_theme_css_overrides_base_popup_rules(tmp_path):
+def test_popup_theme_rules_lay_the_frame_out_as_a_padded_flex_column(tmp_path):
     _, data = _popup_design(tmp_path)
-    css = popup.theme_css(data["theme"])
-    rules = dict(r.split(" { ", 1) for r in css.splitlines())
-    large = rules[".ReactModal__Content.modal-large"]
-    assert "width: 1600px;" in large and "url('assets/panel1.png') center / 100% 100% no-repeat" in large
-    assert "padding: 0;" in large and "min-height: 0;" in large and "box-shadow: none !important;" in large
-    normal = rules[".ReactModal__Content"]
-    assert "width: 1400px;" in normal and "top: 0px;" in normal and "left: 0px;" in normal  # centred frame
-    alert = rules[".swal2-container .swal2-popup.popup-alert"]
-    assert "display: block !important;" in alert and "padding: 0 !important;" in alert  # sweetalert2 inline grid
-    assert "font-size: 0;" in rules[".ReactModal__Content .modal-button .modal-button-confirm"]  # label in the art
-    assert "url('assets/x4.png')" in rules[".ReactModal__Content .close"]
-    assert "height: " in rules[".swal2-container .swal2-popup.popup-alert .swal2-html-container"]
-    assert "!important" in rules[".swal2-container .swal2-popup.popup-alert .swal2-html-container"]
-    title = rules[".ReactModal__Content.modal-large .modal-description .modal-title"]
-    assert "font-size: 60.0px;" in title and "color: #ffff18;" in title and "text-transform: none;" in title
-    scss = react.theme_scss(css)
-    assert scss.startswith("// psd2ui:modal-theme begin") and scss.rstrip().endswith("// psd2ui:modal-theme end")
-    assert "@include px2res(width, 1600);" in scss and "url(/images/panel1.png)" in scss
+    rules = {"/".join(r["path"]): r["decls"] for r in popup.theme_rules(data["theme"])}
+    t = data["theme"]["normal"]
+    ax, ay, aw, ah = t["area"]
+    frame = rules[".ReactModal__Content"]
+    top = t["title"]["box"][1]
+    # padding = the content area's insets (top: the title, the first flow element)
+    assert frame["padding"] == " ".join(popup._px(v) for v in (top, 1400 - ax - aw, 760 - ay - ah, ax))
+    assert (frame["width"], frame["height"], frame["min-height"]) == ("1400px", "760px", None)
+    assert frame["background"] == "url('assets/panel4.png') center / 100% 100% no-repeat"
+    assert frame["border"] is None and frame["border-radius"] is None
+    assert frame["overflow"] == "visible"                                  # its close sticks out of the frame
+    title = rules[".ReactModal__Content/.modal-description"]
+    lh = t["title"]["box"][3]
+    assert title["height"] == popup._px(lh) and title["margin"].startswith(f"0 0 {popup._px(ay - top - lh)} ")
+    assert title["position"] is None and title["width"] is None          # in flow, stretched
+    text = rules[".ReactModal__Content/.modal-description/?.modal-title"]
+    assert (text["font-size"], text["color"], text["text-transform"]) == ("60.0px", "#ffff18", "none")
+    assert rules[".ReactModal__Content/.modal-content"] == {"flex": "1", "min-height": "0", "padding": "0",
+                                                            "position": "relative"}
+    row = rules[".ReactModal__Content/.modal-button"]
+    assert (row["position"], row["left"], row["top"]) == ("absolute", "450px", "710px")
+    assert rules[".ReactModal__Content/.modal-button/button"]["font-size"] == "0"   # label baked into the art
+    close = rules[".ReactModal__Content/.close"]
+    assert (close["top"], close["right"], close["left"]) == ("-10px", "-20px", None)
+    # large: only what differs from the normal frame; equal values are deleted so they come from the normal rules
+    large = rules[".ReactModal__Content/&.modal-large"]
+    assert large["width"] == "1600px" and large["overflow"] is None       # visible like the normal frame
+    assert large["position"] is None and large["border"] is None
+    assert rules[".ReactModal__Content/&.modal-large/.modal-button/button"]["background"].startswith("url('assets/btn1")
+    assert all(v is None for v in rules[".ReactModal__Content/&.modal-large/.modal-description/?.modal-title"].values())
+    # alerts: wherever the project nests .swal2-popup; title text on the one .swal2-title element
+    assert rules[".swal2-popup/.swal2-title"]["font-family"] and rules[".swal2-popup/.swal2-title"]["padding"] == "0"
+    assert rules[".swal2-popup/.swal2-actions/.swal2-confirm"]["box-shadow"] == "none"
+    assert rules[".swal2-popup/.swal2-close"]["font-size"] == "0"
 
 
-def test_popup_round_converts_to_modal_on_project_modal(tmp_path):
+_BASE_SCSS = """.swal2-container.swal2-backdrop-show {
+  .swal2-popup {
+    display: flex;
+  }
+}
+.swal2-container.swal2-center {
+  .swal2-popup {
+    @include px2res(width, 1229);
+    @include px2res(min-height, 649);
+    @include px2res(padding, 0, 20, 20, 20, !important);
+    background: url(/images/bg_modal.png); // old frame
+    background-size: 100% 100%;
+    /* keep { me } */
+    .swal2-title {
+      @include px2res(font-size, 50);
+      line-height: 1em;
+      @include px2res(line-height, 50);
+      background-image: -webkit-linear-gradient(
+        -90deg,
+        #015eea 0%,
+        #00c0fa 100%
+      );
+      @include px2res(border, 3, "solid", #{#6bd995});
+      &:hover { color: red; }
+    }
+  }
+}
+.ReactModal__Content {
+  @include px2res(width, 1200);
+  &.modal-large { @include px2res(width, 1456); }
+  .close { right: 0; }
+}
+"""
+
+
+def _scss_render(prop, value, important):
+    return react.scss_decl(prop, value, important)
+
+
+def test_scss_editor_replaces_adds_and_deletes_in_the_existing_blocks():
+    from psd2ui import scss
+    rules = [scss.Rule([".swal2-popup"], {"width": "965px", "min-height": None, "padding": "10px 0 0 5px",
+                                         "background": "url('assets/f.png') center / 100% 100% no-repeat",
+                                         "height": "485px"}),
+             scss.Rule([".swal2-popup", ".swal2-title"], {"line-height": "55px", "background": None, "border": None,
+                                                         "color": "#000"}),
+             scss.Rule([".swal2-popup", ".swal2-actions", ".swal2-confirm"], {"width": "100%", "margin": None}),
+             scss.Rule([".ReactModal__Content", "&.modal-large", ".close"], {"right": "16px"}),
+             scss.Rule([".ReactModal__Content", ".modal-title"], {"margin": None}, create=False)]
+    text, changed, created = scss.apply(_BASE_SCSS, rules, _scss_render)
+    popup_block = text.split(".swal2-container.swal2-center {")[1]
+    assert "@include px2res(width, 965);" in popup_block and "1229" not in text     # in place, in the biggest block
+    assert "min-height" not in text and "background-size" not in text
+    assert '@include px2res(padding, 10, 0, 0, 5, "!important");' in text           # keeps the base's !important
+    assert "background: url(/images/f.png) center / 100% 100% no-repeat; // old frame" in text
+    assert "/* keep { me } */" in text and "&:hover { color: red; }" in text and "display: flex;" in text
+    title = text.split(".swal2-title {")[1].split("&:hover")[0]
+    assert title.count("line-height") == 1 and "@include px2res(line-height, 55);" in title
+    assert "gradient" not in text and "#6bd995" not in text and "color: #000;" in title
+    # a missing element gets one nested block in its parent, never a new top-level selector chain
+    assert ".swal2-actions .swal2-confirm {\n      width: 100%;\n    }" in popup_block
+    assert "@include px2res(right, 16);" in text.split("&.modal-large {")[1].split("\n  .close")[0]
+    assert created == 2 and changed == 13
+    again, changed2, created2 = scss.apply(text, rules, _scss_render)
+    assert again == text and (changed2, created2) == (0, 0)                         # idempotent
+
+
+def test_scss_editor_keeps_a_hand_expanded_value_with_its_widescreen_twin():
+    from psd2ui import scss
+    base = ".a {\n  color: red;\n  .b { top: 0; }\n}\n"
+    rule = [scss.Rule([".a"], {"text-shadow": "2px 2px 0 rgba(0, 0, 0, 0.5)"})]
+    once, _, _ = scss.apply(base, rule, _scss_render)
+    assert once.index("@include widescreen") < once.index(".b {")
+    twice, n, _ = scss.apply(once, rule, _scss_render)
+    assert twice == once and n == 0
+    gone, _, _ = scss.apply(once, [scss.Rule([".a"], {"text-shadow": None})], _scss_render)
+    assert gone == base
+
+
+def test_popup_theme_install_edits_the_project_base_rules(tmp_path):
+    _, data = _popup_design(tmp_path)
+    f = tmp_path / "_modal.scss"
+    f.write_text(_BASE_SCSS + "\n// psd2ui:modal-theme begin\n.x { a: b; }\n// psd2ui:modal-theme end\n")
+    assert popup.remove_block(f, popup.THEME_BLOCK)
+    theme = {"stage": [1920, 1080], "rules": popup.theme_rules(data["theme"])}
+    changed, created = popup.apply_theme(f, theme)
+    text = f.read_text()
+    assert changed > 0 and "psd2ui:" not in text and text.count(".ReactModal__Content {") == 1
+    assert text.count(".swal2-popup {") == 2                                         # no new chains
+    assert "@include px2res(width, 1400);" in text.split(".ReactModal__Content {")[1]
+    assert popup.apply_theme(f, theme) == (0, 0) and f.read_text() == text
+
+
+def test_popup_round_converts_to_modal_with_plain_module_classes(tmp_path):
     mp, data = _popup_design(tmp_path)
     for unit, comp in (("ev__hist", "ModalHistory"), ("ev__list", "ModalList")):
         manifest = json.loads((tmp_path / unit / "manifest.json").read_text())
         html, css, _ = popup.draft(manifest, data["units"][unit], data["theme"], mp, unit, {})
-        assert 'class="popup-body"' in html and "modal-large" in html
-        tsx, scss = react.convert_modal(html, css, comp, unit)
+        assert 'class="popup-body"' in html and "modal-large" in html and popup.SKELETON in html
+        assert "<p " not in html and "<span " not in html                     # out of reach of base p/span rules
+        tsx, scss_text = react.convert_modal(html, css, comp, unit)
         assert "import Modal from './Modal'" in tsx and f"import style from './{comp}.module.scss'" in tsx
-        assert "haveScroll" in tsx and "hideCancelButton" in tsx and "handleClickConfirm={close}" in tsx
-        assert "hideConfirmButton" not in tsx and "hideCloseButton" not in tsx
-        assert ".ReactModal__Content {" not in scss and "modal-title" not in scss       # theme rules stay global
-        assert ":global(.ReactModal__Content) .popup-body {" in scss
+        assert 'wrapperClassName="modal-large"' in tsx and "haveScroll" in tsx and "hideCancelButton" in tsx
+        assert "handleClickConfirm={close}" in tsx and "hideConfirmButton" not in tsx and "hideCloseButton" not in tsx
+        assert ":global" not in scss_text and "ReactModal" not in scss_text and "modal-title" not in scss_text
+        assert scss_text.count(".popup-body {") == 1
     assert "title=" not in tsx and "Danh sách" in tsx                  # ev__list: title is content, no title prop
-    assert "wrapperClassName={`modal-large ${style['popup-area']}`}" in tsx
-    assert ":global(.ReactModal__Overlay) :global(.ReactModal__Content).popup-area :global(.modal-content)" in scss
-    assert ":global(.ReactModal__Content) .popup-body .item {" in scss   # beats the base `.ReactModal__Content p`
+    assert "\n.item {" in scss_text
 
 
-def test_popup_round_converts_to_alert_call(tmp_path):
+def test_popup_round_converts_to_alert_helper(tmp_path):
     mp, data = _popup_design(tmp_path)
     manifest = json.loads((tmp_path / "ev__ok" / "manifest.json").read_text())
     html, css, _ = popup.draft(manifest, data["units"]["ev__ok"], data["theme"], mp, "ev__ok", {})
-    md, block = react.convert_alert(html, css, "ev__ok", "success", trigger="claim")
-    assert 'showSuccess("", {' in md and '"title": "Chúc mừng"' in md and "(claim)" in md
-    assert '"customClass": "popup-success popup-ok"' in md and '"confirmBtn": "OK"' in md
-    assert '\\"popup-body\\"' in md and "Tên" in md and "canClose" not in md
-    assert block.startswith("// psd2ui:ev__ok begin")
-    assert ".swal2-container .swal2-popup.popup-ok .popup-body .card {" in block
-    assert "url(/images/card.png)" in block and "swal2-title" not in block
+    ts, scss_text = react.convert_alert(html, css, "AlertOk", "ev__ok", "success", trigger="claim")
+    assert ts.startswith("import style from './AlertOk.module.scss'")
+    assert "showSuccess('', { title: \"Chúc mừng\", customHtml: alertOkHtml(), confirmBtn: \"OK\" })" in ts
+    assert "opened by: claim" in ts and "export const alertOkHtml = () =>" in ts
+    assert "class=\"${style['popup-body']}\"" in ts and "${style['card']}" in ts and "Tên" in ts
+    assert "canClose" not in ts and "customClass" not in ts
+    assert ":global" not in scss_text and "swal2" not in scss_text and "\n.card {" in scss_text
+    assert "url(/images/card.png)" in scss_text

@@ -12,8 +12,8 @@ flowchart LR
   MP --> L[layout<br/>elements + reference + requirement<br/>→ HTML/CSS flex/grid]
   L --> V[verify<br/>Chrome screenshot · pixel diff · text + image box check]
   V -- FIX.md / diff --> L
-  V --> R[react<br/>pages · Modal&lt;Name&gt;.tsx · show*() calls · API TODOs]
-  R --> I[install<br/>public/images · src/pages · components/Modal · _modal.scss]
+  V --> R[react<br/>pages · Modal&lt;Name&gt;.tsx · Alert/&lt;Name&gt;.ts · API TODOs]
+  R --> I[install<br/>public/images · src/pages · components/Modal, Alert · _modal.scss rules edited]
 ```
 
 The two judgement steps (**map**, **layout**) are done by whoever runs the CLI:
@@ -51,10 +51,10 @@ Agent mode (from the React project root, `REQUIREMENT.md` from the create-requir
 
 ```bash
 psd2ui extract DESIGN.psd --out design/event
-psd2ui assets  DESIGN.psd --out design/event --prefix event_ [--format webp]
+psd2ui assets  DESIGN.psd --out design/event --prefix event_ [--format webp] [--project .]
 psd2ui map     design/event                 # -> MAPPING_TASK.md; agent writes design/event/mapping.json
 psd2ui map     design/event --check         # validate; if it lists split layers:
-psd2ui assets  DESIGN.psd --out design/event --prefix event_   # re-cut with the split
+psd2ui assets  DESIGN.psd --out design/event --prefix event_ --project .  # re-cut + images + generate-css
 psd2ui build  design/event --project .      # drafts (checked) + react + install + generate-css, ~20 s
 # the same, step by step:
 psd2ui layout  design/event --project .     # -> TASK.md + generated draft round_0.md, already checked -> FIX.md
@@ -97,9 +97,8 @@ mapping.json / MAPPING_TASK.md requirement ↔ design mapping (agent task + answ
 <unit>/layout/verify_r<n>/     report.md, compare.png, diff.png, regions/ per refinement round
 react/pages/<Component>/       index.tsx + Style.module.scss (screens, tabs, pages)
 react/modals/Modal<Name>.tsx   content popups on the project's <Modal> (+ Modal<Name>.module.scss: their content)
-react/alerts/<unit>.md         notification popups: the showSuccess/showError/showConfirm call to paste
-react/modal_scss/              modal-theme.scss (the popup frames) + <unit>.scss (an alert's customHtml), merged into
-                               src/styles/base/_modal.scss by `install`
+react/alerts/<Name>.ts         notification popups: customHtml builder (+ <Name>.module.scss), the show…() call in its doc
+react/modal_theme.json         the popup frames as edits of the project's base popup rules (applied by `install`)
 popups.json / popups.md        popup frames chosen per class, what each popup uses (title, close, button, content area)
 ```
 
@@ -112,38 +111,49 @@ Popups never become pages; they use the project's own building blocks, restyled 
 
 | `role` | built with | styles |
 |---|---|---|
-| `modal` (rules, history, missions, reward lists…) | `Modal<Name>.tsx` wrapping `<Modal>` (react-modal), opened by a `modal<Name>Status` store flag, installed next to the project's `Modal.tsx` | frame: `psd2ui:modal-theme` block; content: `Modal<Name>.module.scss` |
-| `alert` (claim success, error, login required, confirm…) | `showSuccess` / `showError` / `showConfirm` from `src/lib/alert.ts` (sweetalert2), `customHtml` + `customClass` | frame: `psd2ui:modal-theme`; content: a `psd2ui:<unit>` block |
+| `modal` (rules, history, missions, reward lists…) | `Modal<Name>.tsx` wrapping `<Modal>` (react-modal), opened by a `modal<Name>Status` store flag, installed next to the project's `Modal.tsx` | frame: the project's `.ReactModal__Content` rules; content: `Modal<Name>.module.scss` |
+| `alert` (claim success, error, login required, confirm…) | `showSuccess` / `showError` / `showConfirm` from `src/lib/alert.ts` (sweetalert2) with `customHtml: <name>Html()` from `src/components/Alert/<Name>.ts` | frame: the project's `.swal2-popup` rules; content: `<Name>.module.scss` |
 
 `"popups": "frame"` (default). A design has two modal frames — `size` `large` (`.ReactModal__Content.modal-large`,
 usually rules / history, `haveScroll`) and `normal` (`.ReactModal__Content`) — and one alert frame (`.swal2-popup`)
 drawn like the normal modal. `layout` / `build` extract, per class, from the most representative popup (frame size
 shared by the most popups, then close + button + title, then the least content): the frame panel image (a full-stage
 dim layer is the overlay, left out), the title (topmost text in the top band: band position + text style), the close
-button, the action button (its label baked in the art or HTML text) and the content area (union of the content of
-the class's popups). That becomes one `// psd2ui:modal-theme begin … end` block appended to
-`src/styles/base/_modal.scss` (replaced on re-install): sizes via px2res, frame image `100% 100%`, no
-border/radius/padding/gradient, children absolutely placed, selectors as specific as the projects' base rules and
-later in the file, `!important` only where the base or sweetalert2 use it. Each popup then gets only its content:
-everything but frame / title / close / button, laid out by the page draft relative to the content area (popups with
-another frame size keep their place relative to the frame centre). A title is the component's `title` when it has
-the theme title's style and place, else it stays content; content that does not fit the class area gets its own
-(`popup-area` wrapper class / alert block). `<out>/popups.md` says what was chosen and why.
+button, the action button (its label baked in the art, or the HTML text drawn over it → `confirmText`) and the
+content area (union of the content of the class's popups, inside the frame).
+
+The theme **edits the project's existing popup rules in place** (`psd2ui/scss.py`, a block-path editor that keeps
+comments, `&` selectors, mixins and `#{}`): in `.ReactModal__Content { … }`, its `.modal-description`,
+`.modal-content`, `.modal-button button`, `.close`, and the `.swal2-popup` block wherever the project nests it
+(`.swal2-container.swal2-center { .swal2-popup { .swal2-title … } }`), a declaration is replaced where it exists
+(`@include px2res(width, …)` included, keeping the base's `!important`), added where missing, deleted where it
+conflicts (old gradient `background-image`, `border`, `border-radius`, `min-height`, the base's absolute title).
+The base's flex column stays: frame size + image, `padding` = the content area's insets, the title as the first flow
+element (`margin-bottom` = gap to the content area), close and button at their PSD boxes. `&.modal-large` gets only
+what differs. A nested rule is created only when the base has none for that element (e.g.
+`.swal2-actions .swal2-confirm`). No selector chain is appended; `install` removes the `psd2ui:modal-theme` and
+per-popup blocks of earlier versions; a re-run changes nothing. Each popup then gets only its content: everything but
+frame / title / close / button, laid out by the page draft relative to the content area (popups with another frame
+size keep their place relative to the frame centre), plain CSS-module classes, texts as `<div>` so the base tag rules
+(`.ReactModal__Content p, li`, `.modal-content span`, `h2`) never reach them. A title is the component's `title` when
+it has the theme title's style and place, else it stays content. A popup whose content goes beyond the class content
+area is not overridden: `<out>/popups.md` lists it for the team (with what was chosen and why).
 
 - The prefill proposes the splits that cut the frame panel alone (`popup_close`, `popup_button` inside the frame
   image) and the `size` of every modal (frames grouped by size; the bigger of the two most used = large; a rules /
   history name or title = large; one frame size = all normal).
-- The preview of a popup round is the DOM `<Modal>` / `showMessage` render, on `theme.css` (the theme in px); only
-  `.popup-body` is the popup's own. Rounds from before frame mode are replaced by a new draft.
+- The preview of a popup round is the DOM `<Modal>` / `showMessage` render on `theme.css` (the base popup layout + the
+  theme edits, in px); only `.popup-body` is the popup's own. Rounds for an older popup skeleton get a new draft.
 - `"popups": "manual"`: the team builds popups by hand; `layout`, `react` and `verify --unit all` skip popup units and
   the states drawn inside them (naming one with `--unit` still builds it on the theme).
 - Hidden states drawn inside a popup (a tab of a popup) are not built in frame mode.
 
-Birthday event (8 popups, 1 PSD re-cut with 14 proposed frame splits, `build` 49 s for 24 units): large from Thể lệ,
-normal from Nhiệm vụ, alert from Thông báo. In the app (verify, page behind hidden): Thể lệ 0.09 %, Nhiệm vụ 1.12 %,
-Thông báo nhận quà 0.62 %, Thông báo 0.17 %, Danh sách quà 0.56 %, all texts and images on their PSD boxes; Lịch sử
-3.4 % (its title is drawn 6 px lower than Thể lệ's). Popups drawn on another frame (download notice 1229×649, birthday
-reward with a purple title) show the class frame: their frame/button boxes are reported off.
+World Cup 2026 event (9 popups, `build` 57 s for 13 units): `_modal.scss` went from 1375 lines (898 base + a 353-line
+appended theme block + 3 alert blocks) to 965 (127 lines added / 60 removed, all inside the existing popup rules,
+5 nested rules created); modal content modules have no `:global` (was 130); alerts are 3 TS helpers + modules (133
+lines) instead of 144 global lines. In the app: Thể lệ 0.08 %, Dự đoán đầu bảng 0.53 %, Dự đoán nhà vô địch 1.23 %,
+Quà dự đoán 0.12 %, Nhập mã 0.47 %, the three alerts 0.22–0.43 %, every text and image on its PSD box; Lịch sử
+3.45 % (its own title + tab bar sit above the content area, clipped by the scroll area: listed in popups.md).
 
 ## Cut rules (`assets`)
 
@@ -254,11 +264,13 @@ it installed that the cut no longer produces — unless something in `src/` stil
 ## Build in one step
 
 `psd2ui build DIR --project .` runs, for every unit (popups on the popup theme, skipped with `"popups": "manual"`): the
-draft + check (4 units at a time, `--jobs`), React conversion (pages, modals, alert calls, shared header, event
-background, popup theme), install (pages, modals, images — updating the ones it installed — header styles, background
-and popup blocks) and the project's `generate-css` with its package manager. Units that already have a round are
-re-checked, not re-drafted. It ends with the routes and popups (store flags, alert calls) to wire and the units that
-are not clean. Birthday event, 16 page units: 21 s.
+draft + check (4 units at a time, `--jobs`), React conversion (pages, modals, alert helpers, shared header, event
+background, popup theme), install (pages, modals, alert helpers, images — updating the ones it installed — header
+styles, background block, popup rules edited in place) and the project's `generate-css` with its package manager.
+`assets --project` already installs the images and runs `generate-css` right after the cut, so `Base.module.scss` is
+fresh before mapping and build. Units that already have a round are re-checked, not re-drafted. It ends with the
+routes and popups (store flags, alert helpers) to wire and the units that are not clean. Birthday event, 16 page
+units: 21 s.
 
 ## Prefilled mapping
 

@@ -102,8 +102,10 @@ def _px(v: float) -> str:
 
 
 class Draft:
-    def __init__(self, manifest: dict, font_table: dict, mp: dict, unit: str):
-        self.m, self.fonts, self.unit = manifest, font_table, unit
+    def __init__(self, manifest: dict, font_table: dict, mp: dict, unit: str, text_tag: str | None = None):
+        """text_tag: one tag for every text and run (popups: "div", out of reach of the base `p` / `span` rules);
+        None: <p> for paragraphs, <span> otherwise."""
+        self.m, self.fonts, self.unit, self.text_tag = manifest, font_table, unit, text_tag
         self.fields = {k: v.get("field") for k, v in mp.get("elements", {}).get(unit, {}).items()}
         self.lists = {e: l["field"] for l in mp.get("lists", {}).get(unit, []) for e in l.get("elements", [])}
         self.anims = mp.get("animations", {}).get(unit, {})
@@ -276,12 +278,15 @@ class Draft:
                     for k, r in enumerate(runs):
                         rc = f"{c}__run{k + 1}"
                         self.rule(f".{rc}", {"font-size": _px(r["size"]), "color": r["color"],
-                                             "font-family": f"\"{r['family']}\"", "font-weight": r["weight"]})
-                        parts.append(f'<span class="{rc}">{_esc(r["text"])}</span>')
+                                             "font-family": f"\"{r['family']}\"", "font-weight": r["weight"],
+                                             **({"display": "inline"} if self.text_tag else {})})
+                        rt = self.text_tag or "span"
+                        parts.append(f'<{rt} class="{rc}">{_esc(r["text"])}</{rt}>')
                     text = "".join(parts)
                 else:
                     text = "<br>".join(_esc(x) for x in n["content"].split("\n"))
-                tag = "p" if "\n" in n["content"] or b[3] > float(n["css"]["line-height"].rstrip("px")) * 1.5 else "span"
+                tag = self.text_tag or ("p" if "\n" in n["content"]
+                                        or b[3] > float(n["css"]["line-height"].rstrip("px")) * 1.5 else "span")
                 el = f'<{tag} class="{c}" data-psd="{n["psd"]}"{attrs}>{text}</{tag}>'
                 if wrap:
                     out += [f'{pad}<div class="{wrap}"{wrap_attrs}>', f"{pad}  {el}", f"{pad}</div>"]

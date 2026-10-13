@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
-__all__ = ["convert", "convert_modal", "convert_alert", "theme_scss", "split_header"]
+__all__ = ["convert", "convert_modal", "convert_alert", "scss_decl", "split_header"]
 
 
 def convert(html: str, css: str, component: str, *, stage_w: int = 1920, stage_h: int = 1080,
@@ -546,16 +546,19 @@ def _css_text(items: list) -> str:
 # ------------------------------------------------------------------------------ popups (project Modal/alert)
 
 POPUP_BODY = "popup-body"   # root of a popup's own content (inside .modal-content / .swal2-html-container)
-POPUP_AREA = "popup-area"   # wrapper class of a modal whose content has its own area
-# classes of the project's popup components and of the psd2ui modal theme (popup.theme_css): global, never content
+# classes of the project's popup components (styled by its base rules, which the popup theme edits): never content
 POPUP_THEME_CLASSES = frozenset({
     "stage", "ReactModal__Overlay", "ReactModal__Content", "modal-large", "modal-description", "modal-title",
     "modal-content", "modal-scrollbar", "modal-button", "modal-button-confirm", "modal-button-cancel", "close",
     "swal2-container", "swal2-popup", "swal2-modal", "popup-alert", "popup-success", "popup-error", "popup-confirm",
     "swal2-title", "swal2-html-container", "popup-alert__message", "swal2-actions", "swal2-confirm", "swal2-styled",
     "swal2-cancel", "swal2-close"})
-_THEME_SEL = re.compile(r"\.(" + "|".join(re.escape(c) for c in sorted(POPUP_THEME_CLASSES, key=len, reverse=True))
-                        + r")(?![\w-])")
+
+
+def scss_decl(prop: str, value: str, important: bool = False, *, stage_w: int = 1920, stage_h: int = 1080,
+              image_prefix: str = "/images/") -> list[str]:
+    """One declaration in PSD px as the project writes it (`@include px2res(width, 965);`, asset urls rewritten)."""
+    return _decl_lines(_Decl(prop, value, important), stage_w, stage_h, image_prefix, keyframes=False)
 
 
 def _classes(el: _Element) -> list[str]:
@@ -587,65 +590,46 @@ def _text(el: _Element | None) -> str:
     return _HTML_WS.sub(" ", "".join(out)).replace(" \n ", "\n").strip()
 
 
-def _serialize(nodes: list[_Element | str], image_prefix: str) -> str:
-    """Inner HTML (for sweetalert html strings), asset paths rewritten, psd2ui data-* attributes dropped."""
-    out = []
-    for n in nodes:
-        if isinstance(n, str):
-            out.append(_HTML_WS.sub(" ", n).replace("&", "&amp;").replace("<", "&lt;"))
-            continue
-        attrs = []
-        for k, v in n.attrs:
-            if k.startswith("data-") or k == "style":
-                continue
-            if k == "src" and v:
-                v = _ASSET_SRC.sub(lambda _m: image_prefix, v, count=1)
-            attrs.append(k if v is None else f'{k}="{v}"')
-        a = "".join(" " + x for x in attrs)
-        out.append(f"<{n.tag}{a}>" if n.tag in _VOID_TAGS else f"<{n.tag}{a}>{_serialize(n.children, image_prefix)}</{n.tag}>")
-    return "".join(out).strip()
-
-
-def _selectors(prelude: str) -> list[str]:
-    out, depth, cur = [], 0, ""
-    for ch in prelude:
-        depth += (ch == "(") - (ch == ")")
-        if ch == "," and depth == 0:
-            out.append(cur.strip())
-            cur = ""
-        else:
-            cur += ch
-    return [*out, cur.strip()]
-
-
-def _popup_items(css: str, scope) -> list:
-    """A popup round's own rules (theme/preview rules dropped), every selector passed through scope()."""
+def _content_items(css: str) -> list:
+    """A popup round's own rules: the rules on the popup components' classes (the theme preview) are dropped."""
     def walk(items):
         kept = []
         for it in items:
-            if not isinstance(it, _Block):
-                kept.append(it)
+            if isinstance(it, _Block) and not it.prelude.startswith("@") \
+                    and not set(re.findall(r"\.([\w-]+)", it.prelude)) - POPUP_THEME_CLASSES:
                 continue
-            if it.prelude.startswith("@"):
-                if not re.match(r"@(?:-\w+-)?keyframes", it.prelude):
-                    it.children = walk(it.children)
-                kept.append(it)
-                continue
-            if not set(re.findall(r"\.([\w-]+)", it.prelude)) - POPUP_THEME_CLASSES:
-                continue  # theme / preview rule
-            it.prelude = ", ".join(scope(s) for s in _selectors(it.prelude))
+            if isinstance(it, _Block) and it.prelude.startswith("@") and not re.match(r"@(?:-\w+-)?keyframes",
+                                                                                       it.prelude):
+                it.children = walk(it.children)
             kept.append(it)
         return kept
     return walk(_parse_css(_strip_comments(css)))
 
 
-def theme_scss(css: str, *, stage_w: int = 1920, stage_h: int = 1080, image_prefix: str = "/images/",
-               name: str = "modal-theme") -> str:
-    """popup.theme_css (PSD px) -> the managed `// psd2ui:modal-theme` block of src/styles/base/_modal.scss."""
-    items = _parse_css(_strip_comments(css))
-    return "\n".join([f"// psd2ui:{name} begin — popup frames from the design (psd2ui popups: frame); generated, "
-                      "re-run `psd2ui build` to update", *_emit(items, 0, stage_w, stage_h, image_prefix),
-                      f"// psd2ui:{name} end", ""])
+_TPL = re.compile(r"[`\\]|\$\{")
+
+
+def _ts_html(nodes: list[_Element | str], image_prefix: str) -> str:
+    """HTML for a TS template literal: classes as CSS-module names (${style['x']}), asset paths rewritten, psd2ui
+    data-* attributes dropped."""
+    out = []
+    for n in nodes:
+        if isinstance(n, str):
+            out.append(_TPL.sub(lambda m: "\\" + m.group(0), _HTML_WS.sub(" ", n).replace("&", "&amp;")
+                                .replace("<", "&lt;")))
+            continue
+        attrs = []
+        for k, v in n.attrs:
+            if k.startswith("data-") or k == "style":
+                continue
+            if k == "class":
+                v = " ".join(f"${{style['{c}']}}" for c in (v or "").split())
+            elif k == "src" and v:
+                v = _ASSET_SRC.sub(lambda _m: image_prefix, v, count=1)
+            attrs.append(k if v is None else f'{k}="{v}"')
+        a = "".join(" " + x for x in attrs)
+        out.append(f"<{n.tag}{a}>" if n.tag in _VOID_TAGS else f"<{n.tag}{a}>{_ts_html(n.children, image_prefix)}</{n.tag}>")
+    return "".join(out).strip()
 
 
 def _tree(html: str) -> _Element:
@@ -667,34 +651,39 @@ def _to_html(nodes: list[_Element | str]) -> str:
         out.append(f"<{n.tag}{a}>" if n.tag in _VOID_TAGS else f"<{n.tag}{a}>{_to_html(n.children)}</{n.tag}>")
     return "".join(out)
 
+def _module_scss(css: str, unit: str, stage_w: int, stage_h: int, image_prefix: str) -> str:
+    return "\n".join([f"// Generated by psd2ui from {unit}: the popup's content. Sizes are PSD px via px2res.", "",
+                      *_emit(_content_items(css), 0, stage_w, stage_h, image_prefix), ""])
+
+
 def convert_modal(html: str, css: str, component: str, unit: str, *, stage_w: int = 1920, stage_h: int = 1080,
                   image_prefix: str = "/images/") -> tuple[str, str]:
     """Popup round (frame mode) -> (<component>.tsx on the project's <Modal>, <component>.module.scss with the
-    popup's own content). Frame, title, close and button are the modal theme's: the round's skeleton only says which
-    the popup uses (title text, .modal-button, .close, modal-large, popup-area)."""
+    popup's own content as plain module classes). Frame, title, close and button come from the project's popup rules:
+    the round's skeleton only says which the popup uses (title text, button label, .close, modal-large)."""
     root = _tree(html)
     content = _find(root, "ReactModal__Content")
     body = _find(content, POPUP_BODY) if content is not None else None
     if body is None:
         raise ValueError(f"{unit}: modal round has no .ReactModal__Content > .{POPUP_BODY} (re-run `psd2ui build`)")
-    cls = _classes(content)
-    large, area = "modal-large" in cls, POPUP_AREA in cls
+    large = "modal-large" in _classes(content)
     title = _text(_find(content, "modal-title"))
+    confirm = _find(content, "modal-button-confirm")
     flag = f"{component[0].lower()}{component[1:]}Status"
     state = {"clsx": False}
     lines = _render(body, 3, image_prefix, state)
     props = [f"modalStatus={{!!{flag}}}", "closeModal={close}", "handleClickOutside={close}"]
-    if area:
-        props.append("wrapperClassName={`" + ("modal-large " if large else "") + f"${{style['{POPUP_AREA}']}}`}}")
-    elif large:
+    if large:
         props.append('wrapperClassName="modal-large"')
     if title:
         props.append(f"title={_attr_value(title)}" if "\n" not in title else f"title={{{json.dumps(title, ensure_ascii=False)}}}")
     if large:
         props.append("haveScroll")
     props.append("hideCancelButton")
-    props += (["handleClickConfirm={close}"] if _find(content, "modal-button-confirm") is not None
-              else ["hideConfirmButton"])
+    if confirm is not None:
+        props += ([f"confirmText={_attr_value(_text(confirm))}"] if _text(confirm) else []) + ["handleClickConfirm={close}"]
+    else:
+        props.append("hideConfirmButton")
     if _find(content, "close") is None:
         props.append("hideCloseButton")
     module = f"./{component}.module.scss"
@@ -705,8 +694,8 @@ def convert_modal(html: str, css: str, component: str, unit: str, *, stage_w: in
         f"import style from '{module}'",
         "",
         f"// Generated by psd2ui from {unit}. Add `{flag}?: boolean` to the store, render <{component} /> once (e.g. in",
-        f"// MainLayout) and open it with updateState('{flag}', true). Frame, title, close and button: the",
-        "// psd2ui:modal-theme block in src/styles/base/_modal.scss; the content: " + module[2:] + ".",
+        f"// MainLayout) and open it with updateState('{flag}', true). Frame, title, close and button: the popup",
+        f"// rules of src/styles/base/_modal.scss; the content: {module[2:]}.",
         f"const {component} = () => {{",
         f"  const {{ {flag}, updateState }} = useStore()",
         f"  const close = () => updateState('{flag}', false)",
@@ -722,69 +711,41 @@ def convert_modal(html: str, css: str, component: str, unit: str, *, stage_w: in
         f"export default {component}",
         "",
     ])
-
-    def scope(sel: str) -> str:
-        if _THEME_SEL.match(sel):  # the content-area override: theme classes are global, popup-area is local
-            return _THEME_SEL.sub(r":global(.\1)", sel)
-        if sel.startswith(f".{POPUP_BODY}"):
-            return f":global(.ReactModal__Content) {sel}"
-        return f":global(.ReactModal__Content) .{POPUP_BODY} {sel}"  # beats the base `.ReactModal__Content p`
-
-    items = _popup_items(css, scope)
-    scss = "\n".join([f"// Generated by psd2ui from {unit}: the popup's content. Sizes are PSD px via px2res.", "",
-                      *_emit(items, 0, stage_w, stage_h, image_prefix), ""])
-    return tsx, scss
+    return tsx, _module_scss(css, unit, stage_w, stage_h, image_prefix)
 
 
-def convert_alert(html: str, css: str, unit: str, alert_type: str, *, stage_w: int = 1920, stage_h: int = 1080,
-                  image_prefix: str = "/images/", trigger: str = "") -> tuple[str, str]:
-    """Popup round (frame mode) of a notification -> (markdown with the showSuccess/showError/showConfirm call to
-    paste, `// psd2ui:<unit>` SCSS block styling its customHtml, scoped by its customClass)."""
+def convert_alert(html: str, css: str, component: str, unit: str, alert_type: str, *, stage_w: int = 1920,
+                  stage_h: int = 1080, image_prefix: str = "/images/", trigger: str = "") -> tuple[str, str]:
+    """Popup round (frame mode) of a notification -> (src/components/Alert/<component>.ts exporting the customHtml
+    builder, with the exact showSuccess/showError/showConfirm call in its doc comment; <component>.module.scss with
+    its content as plain module classes)."""
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*", component):
+        raise ValueError(f"component must be a valid JS identifier, got {component!r}")
     root = _tree(html)
     popup = _find(root, "swal2-popup")
     body = _find(popup, POPUP_BODY) if popup is not None else None
     if body is None:
         raise ValueError(f"{unit}: alert round has no .swal2-popup > .{POPUP_BODY} (re-run `psd2ui build`)")
-    own = {"popup-alert", f"popup-{alert_type}", "popup-no-title"}
-    slug = next((c[6:] for c in _classes(popup) if c.startswith("popup-") and c not in own), "")
-    if not slug:
-        raise ValueError(f"{unit}: alert round has no popup-<name> class on .swal2-popup")
     title = _text(_find(popup, "swal2-title"))
     confirm = _find(popup, "swal2-confirm")
-    data: dict = {}
-    if title:
-        data["title"] = title
-    if any(isinstance(c, _Element) or c.strip() for c in body.children):  # empty: the message carries the text
-        data["customHtml"] = _serialize([body], image_prefix)
-    data["confirmBtn"] = _text(confirm) if confirm is not None else ""
-    if _find(popup, "swal2-close") is None:
-        data["canClose"] = False
-    # showSuccess passes its own customClass in some projects: repeat popup-success, then the scoping class
-    data["customClass"] = " ".join(([f"popup-{alert_type}"] if alert_type == "success" else []) + [f"popup-{slug}"])
-    fields = sorted({v for n in [body, *_walk_el(body)] for k, v in n.attrs if k in ("data-field", "data-list") and v})
     fn = {"success": "showSuccess", "error": "showError", "confirm": "showConfirm"}[alert_type]
-    args = ['""', json.dumps(data, ensure_ascii=False, indent=2)]
-    if alert_type == "confirm":
-        args.append("() => { /* TODO: on confirm */ }")
-    md = (f"# {unit} (alert, {alert_type})\n\nCall where it is triggered" + (f" ({trigger})" if trigger else "")
-          + ":\n\n```ts\n" + f"import {{ {fn} }} from '@/lib/alert'\n\n{fn}({', '.join(args)})\n```\n\n"
-          + "Frame, title, close and button: the psd2ui:modal-theme block; the customHtml: the "
-          + f"psd2ui:{unit} block (both in src/styles/base/_modal.scss)." + "\n"
-          + (f"\nTODO: build customHtml from the API data: {', '.join(fields)} (the sample values above are the PSD's).\n"
-             if fields else ""))
-    scope_root = f".swal2-container .swal2-popup.popup-{slug}"
-
-    def scope(sel: str) -> str:
-        if _THEME_SEL.match(sel):
-            return sel if sel.startswith(".swal2-container") else f".swal2-container {sel}"
-        if sel.startswith(f".{POPUP_BODY}"):
-            return f"{scope_root} {sel}"
-        return f"{scope_root} .{POPUP_BODY} {sel}"
-
-    items = _popup_items(css, scope)
-    block = "\n".join([f"// psd2ui:{unit} begin — alert content, generated, re-run `psd2ui build` to update",
-                       *_emit(items, 0, stage_w, stage_h, image_prefix), f"// psd2ui:{unit} end", ""])
-    return md, block
+    builder = f"{component[0].lower()}{component[1:]}Html"
+    data = ([f"title: {json.dumps(title, ensure_ascii=False)}"] if title else []) + [f"customHtml: {builder}()"]
+    data.append(f"confirmBtn: {json.dumps(_text(confirm) if confirm is not None else '', ensure_ascii=False)}")
+    if _find(popup, "swal2-close") is None:
+        data.append("canClose: false")
+    call = f"{fn}('', {{ {', '.join(data)} }}" + (", onConfirm" if fn == "showConfirm" else "") + ")"
+    fields = sorted({v for n in [body, *_walk_el(body)] for k, v in n.attrs if k in ("data-field", "data-list") and v})
+    doc = [f"{unit} (alert, {alert_type})" + (f", opened by: {trigger.replace('*/', '* /')}" if trigger else "") + ".",
+           "Frame, title, close and button: the popup rules of src/styles/base/_modal.scss; the content:",
+           f"{component}.module.scss. Show it with:", "",
+           f"  import {{ {fn} }} from '@/lib/alert'",
+           f"  import {{ {builder} }} from '@/components/Alert/{component}'", "", f"  {call}"]
+    if fields:
+        doc += ["", f"TODO: replace with API: {', '.join(fields)} (the sample values are the PSD's)."]
+    ts = "\n".join([f"import style from './{component}.module.scss'", "", "/**", *(f" * {d}".rstrip() for d in doc),
+                    " */", f"export const {builder} = () =>", f"  `{_ts_html([body], image_prefix)}`", ""])
+    return ts, _module_scss(css, unit, stage_w, stage_h, image_prefix)
 
 
 def _walk_el(el: _Element):
