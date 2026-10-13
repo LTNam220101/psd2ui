@@ -525,7 +525,7 @@ def _split_guesses(units: list[dict], idx: dict[int, dict], limit: int = 60) -> 
     merged = []  # (image node, inner spec layers)
     for u in units:
         for n, _anc in _walk(u["tree"]):
-            if n["type"] != "image" or not n.get("psd"):
+            if n["type"] != "image" or not n.get("psd") or not n.get("box"):
                 continue
             inner = []
 

@@ -20,7 +20,9 @@ Cut rules (deterministic; steer them with layer-name prefixes or mapping.json "s
      A lone plain vector shape (solid fill/stroke, no effects) -> SVG.
   7. Layers listed in <out>/mapping.json "split" -> their own image, even inside a text-less group.
   Clipping masks travel with their base; adjustment layers above an asset are kept so its
-  colours match the design.
+  colours match the design. A clipped layer cannot be cut alone; a "split" entry for it with
+  "hide_from_base": true leaves it out of its base's image instead (e.g. a portrait over a card
+  background, replaced in the app by an API image).
 """
 
 from __future__ import annotations
@@ -75,10 +77,12 @@ def lineage(layer) -> list:
 
 class Planner:
     def __init__(self, psd, spec: dict, psd_path: Path, fmt: str, prefix: str = "",
-                 split: dict[int, str | None] | None = None):
+                 split: dict[int, str | None] | None = None, hide_from_base: set[int] | None = None):
         self.psd, self.spec, self.psd_path, self.fmt, self.prefix = psd, spec, psd_path, fmt, prefix
         # mapping.json "split": layer id -> asset base name (None = "item"); each becomes its own image
         self.split = split or {}
+        # clipped split layers hidden from their base's render ("hide_from_base": true)
+        self.hide_from_base = hide_from_base or set()
         self.g_angle = P.global_angle(psd)
         self.idx = P.index_layers(psd)
         self.screens = {s.slug: s for s in P.screens(psd, psd_path.stem)}
@@ -167,7 +171,9 @@ class Planner:
                 if m.kind != "type":
                     hide.update(t.layer_id for t in self.visible_texts(m, forced))
         # keep-layers are only exempt from hiding: they keep their own visibility from the PSD
-        return {"hide": sorted(hide - path_ids - keep), "show": sorted(path_ids), "transparent": transparent}
+        hidden_clips = {k for k in keep if k in self.hide_from_base}
+        return {"hide": sorted((hide - path_ids - keep) | hidden_clips), "show": sorted(path_ids),
+                "transparent": transparent}
 
     def box_css(self, layer) -> dict | None:
         """CSS for a lone rectangle / rounded-rectangle shape, or None."""
@@ -443,14 +449,17 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         log=print) -> list[dict]:
     mp = out / "mapping.json"
     split: dict[int, str | None] = {}
+    hide_from_base: set[int] = set()
     for s in (json.loads(mp.read_text(encoding="utf-8")).get("split", []) if mp.exists() else []):
         if isinstance(s, dict):
             split[int(s["id"])] = s.get("name")
+            if s.get("hide_from_base"):
+                hide_from_base.add(int(s["id"]))
         else:
             split[int(s)] = None
     if split:
         log(f"plan: {len(split)} layer(s) split out per mapping.json")
-    pl = Planner(psd, spec, psd_path, fmt, prefix, split)
+    pl = Planner(psd, spec, psd_path, fmt, prefix, split, hide_from_base)
     units: list[dict] = []
     queue = []
     for s in spec["screens"]:
