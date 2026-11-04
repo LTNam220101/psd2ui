@@ -27,10 +27,12 @@ Cut rules (deterministic; steer them with layer-name prefixes or mapping.json "s
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from . import psd as P
@@ -445,6 +447,65 @@ def walk_nodes(nodes):
         yield from walk_nodes(n.get("children", []))
 
 
+class Duplicates:
+    """The same artwork cut from several places (a flag in every match row, the popup close button of every popup)
+    becomes one file: identical pixels, or a difference of at most NEAR channel levels (render rounding), same size and
+    format. The kept name is the shortest of the group (`wc_flag` over `wc_flag_10`); the others are deleted and their
+    nodes point to it."""
+
+    NEAR = 4
+    NEAR_MAX_AREA = 1_000_000  # near-equality is checked for images up to this many pixels (memory)
+
+    def __init__(self) -> None:
+        self.exact: dict[tuple, list[str]] = {}
+        self.arrays: dict[tuple, list[tuple[tuple, np.ndarray]]] = {}  # (size, suffix) -> [(exact key, pixels)]
+
+    def add(self, file: str, im: Image.Image) -> None:
+        a = np.asarray(im.convert("RGBA"))
+        key = (im.size, Path(file).suffix, hashlib.sha1(a.tobytes()).hexdigest())
+        if key in self.exact:
+            self.exact[key].append(file)
+            return
+        group = (im.size, Path(file).suffix)
+        if im.width * im.height <= self.NEAR_MAX_AREA:
+            for other, b in self.arrays.get(group, []):
+                if int(np.abs(a.astype(np.int16) - b).max()) <= self.NEAR:
+                    self.exact[other].append(file)
+                    return
+            self.arrays.setdefault(group, []).append((key, a.astype(np.int16)))
+        self.exact[key] = [file]
+
+    def merge(self, out: Path, log=print) -> dict[str, str]:
+        """Delete the duplicates; -> {removed file: kept file}."""
+        remap = {}
+        for files in self.exact.values():
+            if len(files) < 2:
+                continue
+            keep = min(files, key=lambda f: (len(Path(f).stem), f))
+            for f in files:
+                if f != keep:
+                    remap[f] = keep
+                    (out / f).unlink(missing_ok=True)
+        if remap:
+            log(f"assets: {len(remap)} duplicate image(s) merged into {len(set(remap.values()))} file(s)")
+        return remap
+
+
+def dedup_svgs(out: Path) -> dict[str, str]:
+    """Identical SVG files (same markup) -> one file, shortest name kept."""
+    groups: dict[str, list[str]] = {}
+    for f in sorted((out / "assets").glob("*.svg")) if (out / "assets").is_dir() else []:
+        groups.setdefault(f.read_text(encoding="utf-8"), []).append(f"assets/{f.name}")
+    remap = {}
+    for files in groups.values():
+        keep = min(files, key=lambda f: (len(Path(f).stem), f))
+        for f in files:
+            if f != keep:
+                remap[f] = keep
+                (out / f).unlink(missing_ok=True)
+    return remap
+
+
 def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "png", prefix: str = "",
         log=print) -> list[dict]:
     mp = out / "mapping.json"
@@ -505,6 +566,7 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
             if f.is_file():
                 f.unlink()
     by_node = {}
+    same = Duplicates()
     stream = cached_render(lambda js: render.render(renderer, psd_path, psd, js, log), rc, jobs)
     for idx, im in stream:
         u, j = all_jobs[idx]
@@ -539,12 +601,19 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         if renderer == "psd-tools":
             warns.append("rendered by psd-tools (approximate: some effects/adjustments are not reproduced)")
         by_node[j["node"]] = {"box": [x, y, im.width, im.height], "warnings": warns}
+        same.add(j["file"], im)
+
+    remap = same.merge(out, log)
 
     for u in units:
         for fname, svg in u.pop("svgs"):
             (out / "assets").mkdir(parents=True, exist_ok=True)
             (out / "assets" / fname).write_text(svg, encoding="utf-8")
+    remap.update(dedup_svgs(out))
+    for u in units:
         for n in walk_nodes(u["tree"]):
+            if n.get("file") in remap:
+                n["file"] = remap[n["file"]]
             if n["type"] in ("image", "background"):
                 r = by_node.get(n["id"], {"error": "not rendered"})
                 if "error" in r:

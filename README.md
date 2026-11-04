@@ -173,6 +173,10 @@ Quà dự đoán 0.12 %, Nhập mã 0.47 %, the three alerts 0.22–0.43 %, ever
 8. `mapping.json` `split` layers → their own image, even inside a text-less group (dynamic items in artwork). A
    clipped layer cannot be cut alone: `{"id": …, "hide_from_base": true}` leaves it out of its base's image instead
    (e.g. a player portrait over a card, replaced in the app by an API image).
+9. The same artwork cut from several places (a flag in every match row, the close button of every popup) is saved
+   once: identical pixels, or at most 4 channel levels apart (render rounding), same size and format → one file with
+   the shortest name (`wc_flag` over `wc_flag_10`), every node points to it; identical SVGs likewise.
+   World Cup PSD: 232 → 115 files (117 duplicates merged into 33).
 
 ## Animation
 

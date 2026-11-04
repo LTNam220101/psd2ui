@@ -1102,3 +1102,27 @@ def test_popup_round_converts_to_alert_helper(tmp_path):
     assert "canClose" not in ts and "customClass" not in ts
     assert ":global" not in scss_text and "swal2" not in scss_text and "\n.card {" in scss_text
     assert "url(/images/card.png)" in scss_text
+
+
+def test_identical_and_near_identical_cuts_become_one_file(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from psd2ui import plan
+    a = np.zeros((20, 30, 4), np.uint8)
+    a[..., 3] = 255
+    a[5:10, 5:20, 0] = 200
+    near = a.copy()
+    near[6, 6, 0] = 203                                         # render rounding: still the same art
+    other = a.copy()
+    other[5:10, 5:20, 1] = 90                                  # different art, same size
+    d = plan.Duplicates()
+    (tmp_path / "assets").mkdir()
+    for name, arr in (("x_flag_10", a), ("x_flag", a), ("x_flag_3", near), ("x_flag_4", other)):
+        Image.fromarray(arr).save(tmp_path / "assets" / f"{name}.png")
+        d.add(f"assets/{name}.png", Image.fromarray(arr))
+    remap = d.merge(tmp_path, log=lambda *_: None)
+    assert remap == {"assets/x_flag_10.png": "assets/x_flag.png", "assets/x_flag_3.png": "assets/x_flag.png"}
+    assert sorted(f.name for f in (tmp_path / "assets").iterdir()) == ["x_flag.png", "x_flag_4.png"]
+    (tmp_path / "assets" / "s_2.svg").write_text("<svg/>")
+    (tmp_path / "assets" / "s.svg").write_text("<svg/>")
+    assert plan.dedup_svgs(tmp_path) == {"assets/s_2.svg": "assets/s.svg"}
