@@ -506,6 +506,53 @@ def dedup_svgs(out: Path) -> dict[str, str]:
     return remap
 
 
+def record_duplicates(out: Path, remap: dict[str, str], cut: set[str]) -> None:
+    """<out>/duplicates.json: every file name a cut ever merged -> the file it lives in now (kept across re-cuts),
+    so `install` can move the project's references to it."""
+    f = out / "duplicates.json"
+    old = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    allm = {k: v for k, v in {**old, **remap}.items() if k not in cut}  # a name cut again is its own file
+    for k in list(allm):  # follow chains a -> b -> c, never to a name that is cut again
+        seen = {k}
+        while allm[k] in allm and allm[k] not in seen:
+            seen.add(allm[k])
+            allm[k] = allm[allm[k]]
+    if allm:
+        f.write_text(json.dumps(allm, indent=1, sort_keys=True), encoding="utf-8")
+
+
+TEXT_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".scss", ".css", ".html", ".md", ".json")
+
+
+def rewrite_file_refs(files, moves: dict[str, str]) -> int:
+    """Replace image file names (`wc_bg_6.png` -> `wc_bg_4.png`, whole names only) in text files; -> files changed."""
+    if not moves:
+        return 0
+    rx = re.compile(r"(?<![\w.-])(" + "|".join(re.escape(n) for n in sorted(moves, key=len, reverse=True))
+                    + r")(?![\w-])")
+    changed = 0
+    for p in files:
+        t = p.read_text(encoding="utf-8", errors="ignore")
+        t2 = rx.sub(lambda m: moves[m.group(1)], t)
+        if t2 != t:
+            p.write_text(t2, encoding="utf-8")
+            changed += 1
+    return changed
+
+
+def design_text_files(out: Path) -> list[Path]:
+    """Files derived from earlier cuts that name asset files: drafts/rounds, react output, popups.json/md. Manifests
+    are rewritten by the cut itself; mapping.json holds element ids, not file names."""
+    keep = []
+    for p in out.rglob("*"):
+        rel = p.relative_to(out).parts
+        if not p.is_file() or p.suffix not in TEXT_SUFFIXES or rel[0] in ("assets", ".cache", "verify") \
+                or p.name in ("manifest.json", "mapping.json", "spec.json", "duplicates.json"):
+            continue
+        keep.append(p)
+    return keep
+
+
 def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "png", prefix: str = "",
         log=print) -> list[dict]:
     mp = out / "mapping.json"
@@ -610,6 +657,11 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
             (out / "assets").mkdir(parents=True, exist_ok=True)
             (out / "assets" / fname).write_text(svg, encoding="utf-8")
     remap.update(dedup_svgs(out))
+    cut = {f"assets/{f.name}" for f in (out / "assets").iterdir() if f.is_file()} if (out / "assets").is_dir() else set()
+    record_duplicates(out, remap, cut)
+    n = rewrite_file_refs(design_text_files(out), {Path(k).name: Path(v).name for k, v in remap.items()})
+    if n:
+        log(f"assets: merged file names updated in {n} earlier draft/react file(s) of {out}")
     for u in units:
         for n in walk_nodes(u["tree"]):
             if n.get("file") in remap:

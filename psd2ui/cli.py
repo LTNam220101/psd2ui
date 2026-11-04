@@ -423,12 +423,21 @@ def install_assets(out: Path, img_dir: Path, project: Path, force: bool) -> list
         shutil.copy2(f, dest)
         ledger[name] = new
     stale = [n for n in ledger if n not in current]
-    src_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore")
-                         for p in (project / "src").rglob("*") if p.is_file() and p.suffix in
-                         (".ts", ".tsx", ".js", ".jsx", ".scss", ".css")) if stale else ""
+    srcs = [p for p in (project / "src").rglob("*") if p.is_file() and p.suffix in
+            (".ts", ".tsx", ".js", ".jsx", ".scss", ".css")] if stale else []
+    # a duplicate merged by the cut: its references in src/ move to the kept file (`wc_flag_10` -> `wc_flag`,
+    # as an image path or a Base.module.scss class), so the project needs no manual rename
+    dups = json.loads((out / "duplicates.json").read_text(encoding="utf-8")) if (out / "duplicates.json").exists() else {}
+    moves = {n: Path(dups[f"assets/{n}"]).name for n in stale
+             if f"assets/{n}" in dups and Path(dups[f"assets/{n}"]).name in current}
+    changed = plan.rewrite_file_refs([p for p in srcs if p.name != "Base.module.scss"], moves)  # Base: regenerated
+    if changed:
+        log(f"assets: references to {len(moves)} merged duplicate(s) moved to the kept file in {changed} src file(s)")
+    src_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in srcs
+                         if p.name != "Base.module.scss")
     for n in stale:
         dest = img_dir / n
-        if n in src_text:
+        if re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", src_text):
             log(f"stale asset {n}: no longer cut, but still referenced in src/ — replace the reference, re-run install")
             continue
         if dest.exists() and _sha1(dest) == ledger[n]:

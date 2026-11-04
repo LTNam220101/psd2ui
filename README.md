@@ -176,7 +176,11 @@ Quà dự đoán 0.12 %, Nhập mã 0.47 %, the three alerts 0.22–0.43 %, ever
 9. The same artwork cut from several places (a flag in every match row, the close button of every popup) is saved
    once: identical pixels, or at most 4 channel levels apart (render rounding), same size and format → one file with
    the shortest name (`wc_flag` over `wc_flag_10`), every node points to it; identical SVGs likewise.
-   World Cup PSD: 232 → 115 files (117 duplicates merged into 33).
+   World Cup PSD: 232 → 115 files (117 duplicates merged into 33). The merge is recorded in
+   `<out>/duplicates.json`; the cut rewrites the merged file names in earlier drafts / react output / popups.json, and
+   `install` (or `assets --project`) moves the project's references (`/images/wc_bg_6.png` → `/images/wc_bg_4.png`,
+   whole file names only, `Base.module.scss` is regenerated) and deletes the merged files from `public/images`.
+   On the World Cup project: 6 src files updated, 233 → 116 images, `tsc` unchanged, every popup/page renders the same.
 
 ## Animation
 

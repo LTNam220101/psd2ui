@@ -1126,3 +1126,13 @@ def test_identical_and_near_identical_cuts_become_one_file(tmp_path):
     (tmp_path / "assets" / "s_2.svg").write_text("<svg/>")
     (tmp_path / "assets" / "s.svg").write_text("<svg/>")
     assert plan.dedup_svgs(tmp_path) == {"assets/s_2.svg": "assets/s.svg"}
+
+
+def test_merged_file_names_are_rewritten_as_whole_names_only(tmp_path):
+    from psd2ui import plan
+    f = tmp_path / "a.scss"
+    f.write_text("a { background: url(/images/wc_bg_6.png); } b { background: url(/images/wc_bg_6.png.bak); }\n"
+                 "c { background: url(/images/xwc_bg_6.png); } d { background: url('assets/wc_bg_6.png'); }")
+    assert plan.rewrite_file_refs([f], {"wc_bg_6.png": "wc_bg_4.png"}) == 1
+    t = f.read_text()
+    assert t.count("wc_bg_4.png") == 3 and "xwc_bg_6.png" in t   # a longer name containing it is left alone
