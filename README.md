@@ -80,8 +80,10 @@ psd2ui run DESIGN.psd --out design/event --model gemini:<id> --project . --prefi
 | `elements.<unit>.<id>.field` | dynamic text/image → `data-field` in the layout, `{/* TODO: replace with API: field */}` in TSX |
 | `lists.<unit>[].elements` | instances of one repeated item → identical items in a `data-list` container, TODO in TSX |
 | `split` (`{"id": layer, "name": "reward"}`) | a layer merged into bigger art becomes its own image on the next `assets` (`popup_close` / `popup_button`: a popup frame's close / action button) |
+| `scroll.<unit>[]` (`{"id", "axis": "y"\|"x", "note"}`) | a container that scrolls (history table, rules text, long list, ribbon): the draft keeps its PSD-visible size with `overflow-*: auto`, lays its content out in flow and leaves drawn scrollbar art out. A list item id = that list's own wrapper scrolls; the unit name (popups) = the popup content. In a `large` modal (frame mode) the content area already scrolls (`haveScroll`): no second scroll box |
+| `images.<unit>.<id>` (`"content"\|"decor"`) | overrides the draft's image class: content → `<img alt>` + `object-fit: contain`, decor → CSS background |
 | `popups` | `frame` (default): popups built on the themed project popups; `manual`: left to the team |
-| `questions` | design ↔ requirement gaps, printed by `map --check` |
+| `questions` | design ↔ requirement gaps (and doubtful scroll candidates), printed by `map --check` |
 
 ## Output (`--out`)
 
@@ -231,13 +233,35 @@ note). Output: a table in `report.md`, `viewports/<WxH>/compare.png` and `screen
 `layout` (agent mode) writes `layout/llm/round_0.md` itself and checks it, so the agent starts from a page that
 already matches the PSD instead of copying numbers by hand (`--no-draft` to skip):
 
-- exact boxes; PSD groups become nested containers; evenly spaced equal siblings become flex rows/columns
+- flow layout: each container (stage, PSD group, popup content, scroll box) splits its children into flow and
+  overlay. Children that overlap a sibling beyond a few px (a badge over a card, a decoration over content, a label
+  over its button art; of two, the lower rank goes: decor image < box/svg < group/content image < text) and the
+  shared header are `position: absolute` relative to that container. The rest is laid out by recursive XY-cut:
+  a flex column when they separate along y, else a flex row, else rows of rows (wrapper divs); equal gaps → `gap`,
+  else margins (negative for overlapping glows); cross-axis offsets → margins, or `align-items` / `align-self` when
+  centred; the container's `padding` = the insets of its flow content. Every element keeps its PSD size (texts their
+  line-box height), so the flow reproduces the design exactly. A decor image that is exactly its group's box and lies
+  under everything else becomes the group's background; a list among other things gets its own `data-list` wrapper.
+  Overlays under flow content come first in the DOM and the content they cover gets `position: relative`.
+- images: content → `<img src alt>` + `object-fit: contain` (mapped `elements` / `lists`, items of a detected list,
+  `split` cuts, small images with an item-like name: badge, icon, avatar, reward, item, gift, rank, coin, gem,
+  ticket, player, flag, item ids); decor → `background: url() no-repeat; background-size: 100% 100%` (frames,
+  panels, ornaments, large artwork, art under a centred text label, anything with `shine`). `images` overrides; the
+  draft notes the counts and the ambiguous ones.
+- scroll (`scroll` in the mapping): the container keeps the size the PSD shows (a masked group: its mask box),
+  `overflow-y: auto` / `overflow-x: auto`, content in flow (`flex-shrink: 0` when longer than the box); scrollbar art
+  (thin layers named scroll / scrollbar / thanh cuộn, or a thumb inside a track) is left out of the draft and the
+  checks. A large modal's content area already scrolls (`haveScroll`): nothing is added there.
 - text line boxes computed back from the PSD ink box with the font's real metrics (fontTools: ascent/descent,
   glyph bounds of the actual characters, mixed-size runs as spans). Needs the font files (`--project`).
 - mapping `data-field` / `data-list` / motion presets applied
 
 Measured on 3 PSDs (10 units, 89 texts, fonts from FCM.challenge): 0 text issues, pixel mismatch 0–4.2 %, 12–27 s
 per PSD, no tokens. Popup units get a draft of their content on the popup theme (see Popups).
+Flow layout vs the earlier absolute draft on birthday (24 units), FIX 1308, FX SVD, 1stFCM phase 3 and LM26 (19
+units): `position: absolute` 1895 → 277 declarations, text / image issues unchanged in every unit, pixel mismatch
+within +0.08 pt per unit. In the LM26 app, the history modal's rows are one flow list: 20 rows scroll (scrollHeight
+1888 > 756) where the absolute draft stacked them on top of each other.
 
 ## Verify by unit
 
@@ -298,6 +322,16 @@ dynamic-looking texts (numbers, x10, dates, %, `Label: value`, user name), modal
 a `note`; the top-level `_prefilled` key marks it unreviewed and `map --check` keeps reminding until it is removed.
 FIX 1308: 5 units with the right roles, both headers (g426, g293), 3 lists, 22 fields. Known misses: static texts with
 numbers flagged as dynamic, perspective carousels not seen as lists, every hidden in-page state becomes `tab`.
+
+Scroll containers (`scroll`): confident → entries, doubtful → `questions` ("Is <id> (<what>) in <unit> scrollable
+(y/x)? …"). Entries: a group with a layer mask whose content goes past the mask; the content beside a scrollbar
+(thin track + shorter thumb, or a layer named scroll / thanh cuộn) → its deepest common group (in a popup: the unit,
+i.e. the popup content); a list that goes past its popup's panel, or a vertical list of ≥ 4 in a history / ranking
+popup (its last item id: the list scrolls); a long text (≥ 6 lines, ≥ 150 characters) in a popup or on a panel.
+Questions: other long lists of rows in popups, horizontal ribbons of ≥ 6 items over 60 % of the stage, masked groups
+baked into an image. Scrollbar art baked into a bigger image is proposed as a `split` named `scrollbar` so the next
+cut makes it its own image and the draft leaves it out. Birthday: danh sách quà (masked reward grid g3724), lịch sử
+nhận quà (table beside its scrollbar), milestone ribbon asked; LM26: lịch sử rows (g2510), thể lệ text (t2440).
 
 ## API wiring (`api`, `verify-api`)
 

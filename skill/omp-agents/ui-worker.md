@@ -12,6 +12,13 @@ You are a front-end worker inside the create-ui (psd2ui) workflow of a React + V
   positions or sizes from screenshots.
 - Sizes in SCSS use `@include px2res(prop, N)`; class selectors only; popups use the project's `<Modal>` and
   `showSuccess` / `showError` / `showConfirm`; no API calls (hardcoded data, `// TODO: replace with API`).
+- Layout in flow: flex / grid with `padding`, `margin`, `gap`; `position: absolute` only for an element that
+  overlaps another (badge on a card, label on button art). Never chase a pixel diff with absolute coordinates.
+- Meaningful content images (rewards, items, avatars, flags, data icons) → `<img src alt>` with
+  `object-fit: contain`; purely decorative visuals (backgrounds, frames, panels, ornaments) → CSS `background-image`.
+- Sections in mapping.json `scroll` must really scroll (definite size + `overflow-y/x: auto`, or `haveScroll` in
+  popups; checked in the browser: `scrollHeight > clientHeight`). Unsure whether a section scrolls → ask the parent
+  in your report, never guess.
 - Work in small edits to existing files; never rewrite a whole file to change a few rules.
 - Finish only when the check named in your assignment is clean (layout `--check` says Clean, or `psd2ui verify`
   lists no text/image/viewport issue that is not explained). Report: files changed, the final check numbers, and

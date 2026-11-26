@@ -53,7 +53,7 @@ What keeps it there (measured on three runs of the same event: 81–91 min befor
   message at the end of Step 2. Proceed with the stated defaults if the user says so; never stop again until the
   final report.
 - Long commands run in the background; wait for their result instead of polling or restarting them.
-- Popups are themed, not built from scratch (Step 3): two modal sizes + one alert.
+- Popups follow the Modal standard (Step 3): themed once in `_modal.scss`, title / ✕ / buttons from the Modal props, a width modifier per popup, scrolling and tables done properly.
 
 ## Step 0 — Requirement
 
@@ -102,14 +102,26 @@ and `"popups": "frame"`. **One mapping worker** reads MAPPING_TASK.md, opens the
 the file **in place** (never rewrites the JSON), then deletes `_prefilled` and runs `map --check`:
 - `units`: component names (from the requirement), route, `role`:
   - `screen` / `tab` / `page` → a page;
-  - `modal` (+ `"size": "large" | "normal"`) / `alert` (+ `alert_type`; always the normal frame). The design has two
-    modal frame sizes: the big one is usually rules / history (`large` → `wrapperClassName="modal-large"`), the
-    small one the rest; alerts look like the normal modal. Check the prefilled sizes and the prefilled
-    `popup_close` / `popup_button` splits (the X and the button cut out of each frame image, so the frame panel is
-    cut alone) before the one re-cut;
+  - `modal` (+ `"size": "large" | "normal"`) / `alert` (+ `alert_type`; only for a short message with ≤ 2 buttons —
+    anything with a form, table, tabs or choice cards is a `modal`). A design often has MORE than two panel sizes:
+    `large` = the widest (usually rules / history), `normal` = the most common width; every other size is a
+    per-popup width modifier later (see "Modal standard"), so record the panel width/height in `note`. Check the
+    prefilled `popup_close` / `popup_button` splits (a ✕ that is a live text layer needs no split; a button drawn as
+    an image may be split for its art) before the one re-cut;
   - `trigger`: the page element that opens a popup/tab.
 - `elements` (data fields), `lists` (repeated items), `animations`, `header`, `background` (`cover`, or `fit` only if
   the design says the background must stay inside 1920×1080).
+- `scroll`: `{"<unit>": [{"id": "<group id>", "axis": "y" | "x", "note": "…"}]}` — every section whose content is
+  longer than its visible area (history tables, rules text, long lists, a ribbon in a fixed window). The prefill
+  proposes the clear cases (a clipped group whose content runs past the clip, a drawn scrollbar next to content, a
+  list running past its panel) and puts the doubtful ones in `questions`. The worker checks every list / long text /
+  table against the reference images and the requirement ("show N items", "lịch sử", "thể lệ"); **when it cannot
+  tell whether a section scrolls, or on which axis, it asks** (in its questions) — never guesses. Ids: a group id; a
+  long text's id; a list item id (the list wrapper scrolls); in a popup the unit name (its content area). Keep the
+  prefilled `scrollbar` splits so the drawn scrollbar is cut out of the frame art.
+- `images`: `{"<unit>": {"<image id>": "content" | "decor"}}` — only to correct the default: content (an `<img>`) =
+  data/list/split images and items (rewards, icons, avatars, flags, badges); decor (a CSS background) = backgrounds,
+  frames, panels, ornaments, button art under a label.
 - `split`: keep the prefilled candidates that are really dynamic/interactive, remove decoration, add what is missing
   (the task lists the inner layer ids of every merged image). Known weak spots of the prefill: static texts with
   numbers ("+10", "1 triệu trận") flagged as `elements`; every hidden in-page state guessed as `tab`; perspective
@@ -117,7 +129,8 @@ the file **in place** (never rewrites the JSON), then deletes `_prefilled` and r
 - The worker returns its open questions instead of asking.
 
 Then the main agent: if `split` changed, re-run `assets` once (cached: only new cuts render) and `map --check`; send
-**all** questions (requirement gaps, mapping doubts, the route plan, fonts) to the user in one message.
+**all** questions (requirement gaps, mapping doubts, which sections scroll, the route plan, fonts) to the user in one
+message.
 
 ## Step 3 — Build everything in one command
 
@@ -125,29 +138,62 @@ Then the main agent: if `split` changed, re-run `assets` once (cached: only new 
 $P2U build design/<event> --project .
 ```
 
-Drafts every page unit (exact boxes, PSD groups as containers, evenly spaced rows/columns as flex, text with real
-font metrics, `data-field` / `data-list` / motion from the mapping), checks each one (FIX.md per unit), converts them
-to React pages (`src/pages/<Component>/`, CSS modules with px2res), cuts the shared header out of the pages
+Drafts every page unit in **flow layout** — flex columns / rows with `padding`, `margin` and `gap` from the PSD
+distances; `position: absolute` only for elements that really overlap another (a badge on a card, a label on its
+button art, a decoration over content) — with text placed by the real font metrics, content images as `<img>` with
+`object-fit: contain` and decorative ones as CSS backgrounds, `scroll` containers with a fixed visible size and
+`overflow-y/x: auto` (the drawn scrollbar art dropped), `data-field` / `data-list` / motion from the mapping. It
+checks each one (FIX.md per unit), converts them to React pages (`src/pages/<Component>/`, CSS modules with px2res),
+cuts the shared header out of the pages
 (`design/<event>/react/layout/Header.tsx`, `z-index: 500`), puts the event background on `#main-body` (+ `body` with
 `cover`; pages sharing it get a transparent `.stage`), installs pages and images (updating images it installed
 earlier, never the project's own) and runs `generate-css`. About 20 s for 16 units. It ends with the routes to wire
 and lists units that are not clean (usually a missing font).
 
-**Popups** (`"popups": "frame"`): `build` does not write new popup CSS. It edits the **existing** rules of
-`src/styles/base/_modal.scss` in place — `.ReactModal__Content` (normal frame), its `&.modal-large` (only what
-differs) and `.swal2-popup` (alert), with their existing children (`.modal-description`, `.modal-content`,
-`.modal-button button`, `.close`, `.swal2-title`, `.swal2-html-container`, `.swal2-actions`, `.swal2-close`): frame
-size and image, `padding` = the content area, title style, close and button art. No appended block, no new selector
-chains like `.ReactModal__Content .modal-description .modal-title`, no per-popup global blocks; a re-run is a no-op
-when nothing changed. Each popup's own content is generated like a page, in plain CSS-module classes (no
-`:global(...)`), texts as `<div>` so the base tag rules (`p`, `span`, `h2`) never reach them:
-modals → `src/components/Modal/Modal<Name>.tsx` + `Modal<Name>.module.scss` on the existing `<Modal>`
-(`wrapperClassName="modal-large"`, `title`, `confirmText`, `haveScroll` for large); alerts →
-`src/components/Alert/<Name>.ts` + `<Name>.module.scss` exporting `<name>Html()` built from module classes, with the
-exact `showSuccess/showError/showConfirm('', {…})` call in its doc comment. `design/<event>/popups.md` lists popups
-that do not fit the two frames (their own title/tabs above the content area): the feature worker adapts those inside
-the popup's module — never by adding rules to `_modal.scss`. Never hand-edit the declarations psd2ui owns in
-`_modal.scss` (re-run `build`). `install` keeps existing Modal/Alert files unless `--force`.
+**Popups — the Modal standard** (every popup, themed by psd2ui or not). The project's `<Modal>` renders four parts:
+`.modal-description` (title), `.modal-content` (children), `.modal-button` (buttons) and `.close`. Use them, do not
+redraw them:
+- **Title** → the `title` prop (a string; a node styled by a module class only when the design needs a custom title).
+  Never a text/`div` drawn inside the body. **Buttons** → `confirmText` / `cancelText` / `handleClickConfirm` /
+  `handleClickCancel` (+ `hideCancelButton` / `hideConfirmButton`); in-body buttons (tabs, choice cards, row actions)
+  are real `<button>`s. **✕** → Modal's own `.close` (`hideCloseButton` only when the design has none), never a text
+  "X". **Body** → `children` = content only.
+- **Theme once, in `_modal.scss`, edited in place**: panel fill / border / radius, title typography and divider,
+  `.close` art, `.modal-button button` (primary + secondary), scrollbar. A flat panel is drawn with CSS (fill, radius,
+  border read from the PSD), not with the cut frame image; use an image only when the panel is real artwork. No new
+  selector chains, no per-popup blocks in `_modal.scss`.
+- **Sizes**: base modal and `modal-large` get the two most common widths from the PSD. Every other size is a
+  width / `min-height` modifier in the popup's own module, passed with `wrapperClassName` (doubled class
+  `.wrapper.wrapper { … }` beats `.ReactModal__Content`; no `:global`). Height follows the content (PSD height =
+  `min-height`) except scrolling popups (below). **Never** a full-stage transparent wrapper with absolutely
+  positioned elements — the only exception is a popup that IS a full-screen scene with its own backdrop artwork
+  (e.g. a scanner screen).
+- **Layout inside**: flex / grid with `px2res` gaps and paddings, not absolute coordinates per element.
+- **Scroll**: content that can grow (rules, histories, lists) uses `haveScroll` (react-scrollbars-custom) inside a
+  `.modal-content` with a definite height (the modal's `height` / `max-height` from the PSD, `min-height: 0` on the
+  flex child). Never `overflow: hidden` to crop text, never rely on page scroll. Theme the scrollbar in `_modal.scss`.
+  A large modal's `haveScroll` is the scroll container: no second `overflow` box inside it.
+- **Data**: a table is a real `<table>` (`thead` / `tbody`, rows from an array + `.map()`), a list is `<ul>` /
+  `.map()`, tabs are buttons with `role="tab"` + `aria-selected`, form fields are `<label>` + `<input>` /
+  `<textarea>`, radios / checkboxes are real inputs (CSS-drawn, `appearance: none`).
+- **psd2ui frame theme**: `build` themes `.ReactModal__Content` from ONE representative frame and generates content
+  with coordinates relative to it. When `popups.md` shows different frame sizes or "beyond the content area", do not
+  apply that theme or its coordinates: theme the CSS panel by hand as above. Because `build` rewrites pages and
+  popups, run it in a scratch copy of the project (`rsync` without `node_modules`, symlink `node_modules`,
+  `--project <copy>`) and take only the generated texts, fonts, colours and sizes you need.
+- **Verify**: a popup is checked on its panel box (±3 px), title / button text size and colour, and the size of its
+  main blocks; differences caused by flex layout are acceptable when the report lists them. Never add absolute
+  positions to chase pixel diffs.
+Modals live in `src/components/Modal/Modal<Name>.tsx` + `Modal<Name>.module.scss` (plain CSS-module classes, texts as
+`<div>` so base tag rules never reach them). Alerts (a short message, optionally with an image / reward art and ≤ 2
+buttons) → `src/components/Alert/<Name>.ts` + `<Name>.module.scss` exporting `<name>Html()` and a
+`show<Name>()` helper that calls `showSuccess/showError/showConfirm` (`title`, `customHtml` from module classes,
+`confirmBtn` / `cancelBtn`, `customClass: style['wrapper']` for a width / min-height modifier written as
+`.wrapper.wrapper.wrapper.wrapper { … }`). The `.swal2-popup` theme in `_modal.scss` is the SAME look as the Modal
+(panel, title 54.5px, black ✕ from `.swal2-close`, cancel on the left, primary purple): never restyle an alert per
+popup beyond that modifier. A popup built as an alert must not also exist as a `<Modal>` (remove its store flag and
+MainLayout render). `design/<event>/popups.md` lists popups that do
+not fit the themed frames: they follow the standard above. `install` keeps existing Modal/Alert files unless `--force`.
 
 ## Step 4 — Main agent: shared wiring (~2 min)
 
@@ -173,6 +219,17 @@ section, the rules below, and this loop:
    interactive things; each `data-list` block → hardcoded array + `.map()`; each `field` TODO → a value from that data
    (keep `// TODO: replace with API`). Continuous ribbons as one strip; Story slideshows with progress bars + tap zones.
    Delete the generated page dirs it folds in. Rotated/skewed text keeps its CSS `transform` and `transform-origin`.
+   - **Layout**: keep the flow (flex / grid + `padding` / `margin` / `gap`); never convert it back to absolute
+     coordinates, and do not add `position: absolute` except for real overlaps. A list rendered with `.map()` lays
+     its items out with the container's `gap`, never with per-item coordinates.
+   - **Images**: meaningful content (rewards, items, avatars, flags, icons that carry data) → `<img src alt>` with
+     `object-fit: contain`; purely decorative visuals (backgrounds, frames, panels, ornaments) → CSS
+     `background-image`. Data images from the API go in `<img>`.
+   - **Scroll**: every `scroll` section of its units really scrolls: a definite height (or width for `x`) from the
+     PSD, `overflow-y: auto` / `overflow-x: auto` (`min-height: 0` on a flex child; in popups the modal's
+     `haveScroll`), content in flow inside, the scrollbar themed in CSS (not the drawn art). Check it in the browser:
+     `scrollHeight > clientHeight` and scrolling moves the content (report it). A section that looks like it should
+     scroll but is not in `scroll` → ask the main agent, do not guess.
 2. **Open steps**: give controls stable `data-testid`s; for every state unit its trigger cannot open by itself (story
    slides, scroll positions, in-game states) add `units[<unit>].open` to mapping.json, e.g.
    `{"route": "/", "steps": [{"click": "[data-testid=story-next]", "times": 3}]}` or
@@ -184,7 +241,9 @@ section, the rules below, and this loop:
    and keep its `style[...]` classes. Never write raw `class="..."` strings, `customClass`-scoped global CSS or
    `:global(...)`. Rules/history content: hardcoded or from the existing params, with a TODO. Add
    `units[<popup>].open` (`{"js": "…set the flag / call show…"}`) when its trigger cannot be clicked directly
-   (date-gated, after a game). Do not restyle the modal frame: it comes from `_modal.scss`.
+   (date-gated, after a game). Popup bodies follow the Modal standard (Step 3): title via `title`, ✕ via `.close`,
+   buttons via the Modal props, scrolling content in `haveScroll`, tables as `<table>`; a worker never redraws these
+   parts and never edits `_modal.scss` outside the theme.
 4. `npx tsc --noEmit`, then **verify its own units** as soon as they build:
 
 ```bash
@@ -221,9 +280,15 @@ differences, open questions, anything guessed.
 - **Continuous ribbons** are one horizontal scroll strip, not click-to-swap screens.
 - **Strict interaction fidelity.** Follow REQUIREMENT.md; never invent controls that are not in the design.
 - **Mount at `/` when replacing an event**, and retire the obsolete event code.
-- **Popups use the project's components**, themed by psd2ui: `<Modal>` normal or `modal-large`, alerts through
-  `src/lib/alert.ts`. Never a new modal library, never a popup turned into a page, never hand-edit the theme block.
+- **Popups use the project's `<Modal>` and follow the Modal standard** (Step 3): title = `title` prop, ✕ = `.close`,
+  buttons = Modal props, long content = `haveScroll`, tables = `<table>`, layout = flex/grid. Alerts through
+  `src/lib/alert.ts` only for short messages. Never a new modal library, never a popup turned into a page, never a
+  full-stage absolute wrapper (except a full-screen scene popup).
 - **CSS modules**, `@include px2res(prop, N)` for sizes, class selectors only, no inline layout styles.
+- **Flow layout**: padding / margin / flex / grid / gap; `position: absolute` only for elements that overlap another.
+- **Images**: content → `<img>` with `object-fit: contain`; decoration → CSS `background-image`.
+- **Scrollable sections scroll**: definite size + `overflow: auto` (or `haveScroll` in popups); unsure which sections
+  scroll → ask the user, never guess.
 - **One component per file**, under `src/components/feature/<Feature>/`.
 - **Images come from the pipeline** (`public/images/`, installed by `build`), never exported by hand.
 
@@ -241,7 +306,10 @@ differences, open questions, anything guessed.
 | Workers on the default (Opus) agent | `ui-worker` for every slice |
 | Main agent reading reports / fixing pages late in a long session | Dispatch the route's worker again; main reads only `verify/summary.md` |
 | Names clashing with existing images | `--prefix <event>_` on `assets` |
-| Building a popup from scratch / restyling its frame by hand | `"popups": "frame"`: `build` themes the frame; workers only wire flags/calls and data |
+| Building a popup from scratch / restyling its frame by hand | Theme `_modal.scss` once (CSS panel), per-popup width modifier in its module; workers wire flags/calls and data |
+| Title, ✕ or buttons drawn as text/divs inside the popup body | `title` prop, Modal `.close`, `confirmText`/`cancelText` |
+| `overflow: hidden` on long popup text / history as stacked divs | `haveScroll` + definite height; real `<table>` |
+| Full-stage transparent wrapper + absolute coordinates for a normal popup | Flex/grid body + width modifier (`.wrapper.wrapper`) |
 | Header copied into every page / `install --force` for the header | `build` writes one Header; merge it into `src/layouts/Header.tsx` by hand |
 | Child `.stage` hiding the global background / covering the header | Transparent `.stage`; header `z-index: 500`, backdrops `z-index: 1` |
 | Ribbon split into screens; pagination buttons invented | One strip; Story progress bars + tap zones |
@@ -249,3 +317,6 @@ differences, open questions, anything guessed.
 | Copying re-cut images into `public/images` by hand | `build` / `install` update the images they installed |
 | Guessing `--click` / `--ref` for a state | `units[u].open` in mapping.json; `verify --unit <unit>` |
 | Polling or restarting a long command | Run it in the background once and wait for its result |
+| Every element `position: absolute` with left/top | Flow layout: flex + padding / margin / gap; absolute only for overlaps |
+| Reward / avatar / flag as a CSS background, or a panel frame as `<img>` | Content → `<img>` + `object-fit: contain`; decoration → background |
+| A history / rules / long list that does not scroll (cropped or overflowing) | `scroll` in mapping.json → fixed size + `overflow: auto`; ask when unsure |

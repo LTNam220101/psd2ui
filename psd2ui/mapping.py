@@ -12,6 +12,8 @@ Produces <out>/mapping.json:
   "split":    [<psd layer id> | {"id": <psd layer id>, "name": "reward"}, …],
   "animations": {"<unit>": {"<element or group id>": {"preset": "float", "trigger": "idle|enter|hover", "delay": 0.2}}},
   "header":   {"<unit>": "<group or element id of the persistent header in that unit>"},
+  "scroll":   {"<unit>": [{"id": "<group or element id>", "axis": "y|x", "note": "why"}]},
+  "images":   {"<unit>": {"<image id>": "content|decor"}},
   "background": "cover|fit",
   "popups": "frame|manual",
   "questions": ["design vs requirement conflicts / gaps"]
@@ -28,6 +30,10 @@ Produces <out>/mapping.json:
 - animations: motion plan (presets from motion.py). Requirement-specified effects first, then the defaults by
   role. Something baked inside a merged image can only move on its own after a split.
 - header: the persistent site header per page unit -> one shared Header component (`react`), removed from pages.
+- scroll: containers that scroll (history tables, rules text, long lists, ribbons): the draft keeps their visible
+  size with overflow auto and their content in flow, and leaves scrollbar art out. A list item id = that list scrolls;
+  the unit name (popups only) = the popup content scrolls. Prefilled from masks, scrollbars, lists and long texts.
+- images: overrides of the content (`<img>`) / decor (CSS background) default of the draft.
 - background: "cover" (default) = the event background also fills the viewport bands outside the 16:9 stage;
   "fit" = it stays inside the 1920x1080 stage (only when the design/requirement says so).
 - popups: "frame" (default) = the project's popup styles are themed from the design's frames (normal / large modal,
@@ -82,6 +88,8 @@ Each unit becomes one React component. Look at each reference image before decid
   "animations": {{"<unit>": {{"<element or group id>": {{"preset": "<preset>", "trigger": "idle|enter|hover",
                                                      "delay": 0.0, "note": "why"}}}}}},
   "header":   {{"<unit>": "<id of the group (or image) that is the persistent header in that page unit>"}},
+  "scroll":   {{"<unit>": [{{"id": "<group or element id that scrolls>", "axis": "y|x", "note": "why"}}]}},
+  "images":   {{"<unit>": {{"<image id>": "content|decor"}}}},
   "background": "cover",
   "popups": "frame",
   "questions": ["…"]
@@ -109,6 +117,16 @@ Rules:
   the design has no persistent header.
 - "background": "cover" (default: the event background also fills the viewport outside the 16:9 stage); "fit" only
   when the design/requirement says the background must stay inside the 1920x1080 stage.
+- "scroll": containers whose content scrolls (history tables, rules text, long lists, a horizontal ribbon in a fixed
+  window): the group (or element: a long text) that scrolls, "y" or "x". The id of a list item = that list's items
+  scroll in their own box (the header row above stays); in a popup, the unit name itself = the popup content scrolls.
+  The layout keeps the design's visible size, sets overflow auto and leaves the drawn scrollbar out. In a "large"
+  modal (frame mode) the content area scrolls already (haveScroll): no inner scroll box is added. The prefill lists
+  confident candidates and asks about the doubtful ones in "questions".
+- "images": only to correct the content/decor default. Content (meaningful pictures: items, icons, avatars, rewards,
+  data images) becomes `<img>`; decor (backgrounds, frames, panels, ornaments, large artwork, button art under a
+  label) a CSS background. Default: mapped in elements/lists, a repeated-list item, a split cut or a small item-like
+  name = content; everything else decor.
 - "animations": the motion plan. Effects named in the requirement come first; otherwise follow the defaults below.
   One entry per id; for a second preset (e.g. hover on a pulsing button) use the id of its group.
   To animate something that is baked into a merged image (a star inside an artwork), split it first.
@@ -446,9 +464,11 @@ def prefill(out: Path) -> dict:
     data: dict = {"_prefilled": PREFILLED, "units": {}, "elements": {}, "lists": {}, "split": [], "animations": {},
                   "header": {}, "background": "cover", "popups": "frame", "questions": []}
     used: set[str] = set()
+    found_by: dict[str, list] = {}
     for u in units:
         name = u["unit"]
         found = _lists(u["tree"], cands[name])
+        found_by[name] = found
         chain, p = [], parent.get(name)
         while p in by and by[p] not in chain:
             chain.append(by[p])
@@ -511,10 +531,177 @@ def prefill(out: Path) -> dict:
     frames = popup.frame_splits(units, roles, idx)
     taken = {s["id"] for s in frames}
     data["split"] = frames + [s for s in _split_guesses(units, idx) if s["id"] not in taken]
+    data["scroll"], questions, bars = _scroll_guesses(units, idx, data["units"], found_by)
+    data["questions"] += questions
+    taken = {s["id"] for s in data["split"]}
+    data["split"] += [b for b in bars if b["id"] not in taken]
     return data
 
 
-_ITEM = re.compile(r"(?i)\b(badge|icon|avatar|reward|item|qua|gift|rank|check|coin|gem|ticket|player)\b|^\d{5,}$")
+_LIST_SCROLL = re.compile(r"\b(lich su|history|log|nhat ky|bxh|xep hang|ranking|rank|leaderboard|danh sach|list)\b")
+
+
+def _spec_box(layer: dict) -> list[float] | None:
+    """Bounds of a spec layer; groups (no own bounds in spec.json) = union of their visible children."""
+    if layer.get("kind") != "group" and "x" in layer and layer.get("w"):
+        return [layer["x"], layer["y"], layer["w"], layer["h"]]
+    bs = [b for b in (_spec_box(c) for c in layer.get("children", [])
+                      if c.get("visible", True) and not c.get("adjustment")) if b]
+    if not bs:
+        return None
+    x0, y0 = min(b[0] for b in bs), min(b[1] for b in bs)
+    return [x0, y0, max(b[0] + b[2] for b in bs) - x0, max(b[1] + b[3] for b in bs) - y0]
+
+
+def _beyond(inner, outer) -> tuple[float, float]:
+    """How far `inner` goes past `outer` along x and y (max over both sides, 0 when inside)."""
+    return (max(0.0, outer[0] - inner[0], inner[0] + inner[2] - outer[0] - outer[2]),
+            max(0.0, outer[1] - inner[1], inner[1] + inner[3] - outer[1] - outer[3]))
+
+
+def _scroll_guesses(units: list[dict], idx: dict[int, dict], roles: dict, found_by: dict
+                    ) -> tuple[dict, list[str], list[dict]]:
+    """Scroll containers: ({unit: [{"id", "axis", "note"}]}, questions for the doubtful ones, split proposals for
+    scrollbar art baked into a bigger image). Confident: a masked group whose content goes past its mask; content
+    beside a scrollbar (thin track + shorter thumb, or a layer named scroll / thanh cuộn); a list that goes past its
+    popup's panel or a history / ranking list of >= 4 rows in a popup; a long text (rules) in a popup or panel.
+    Doubtful (questions): other long vertical lists in popups, long horizontal ribbons, masked content baked into an
+    image, clipped content going past its clip base."""
+    from . import draft as D
+    guesses: dict[str, list[dict]] = {}
+    questions: list[str] = []
+    bars: list[dict] = []
+    for u in units:
+        name = u["unit"]
+        role = roles.get(name, {}).get("role")
+        popup_unit = role in ("modal", "alert")
+        out: list[dict] = []
+        nodes = [n for n, _ in _walk(u["tree"])]
+        parent = {id(c): n for n in nodes if n["type"] == "group" for c in n["children"]}
+        title = " ".join(_words(n.get("content", "")) for n in nodes if n["type"] == "text"
+                         and len(n.get("content", "")) <= 40)
+        words = f"{_words(name.split('__')[-1])} {title}"
+
+        def add(nid: str, axis: str, note: str) -> None:
+            if not any(e["id"] == nid for e in out):
+                out.append({"id": nid, "axis": axis, "note": f"guess: {note}"})
+
+        def ask(nid: str, label: str, axis: str, why: str) -> None:
+            questions.append(f"Is {nid} ({label}) in {name} scrollable ({axis})? {why}")
+
+        # 1. masked group whose content goes past the mask
+        for n in nodes:
+            if n["type"] != "group" or not isinstance(n.get("psd"), int) or not idx.get(n["psd"], {}).get("mask"):
+                continue
+            inner = _spec_box({"kind": "group", "children": idx[n["psd"]].get("children", [])})
+            if inner is None:
+                continue
+            bx, by = _beyond(inner, n["box"])
+            if max(bx, by) > 8:
+                axis = "y" if by >= bx else "x"
+                add(n["id"], axis, f"masked group, its content goes {round(max(bx, by))} px past the mask")
+        # 2. scrollbar art: own nodes, or layers baked into a bigger image
+        sbars = [(n["box"], n) for n in D.scrollbars(u["tree"])]
+        for n in nodes:
+            if n["type"] != "image" or not n.get("psd") or not isinstance(n["psd"], list):
+                continue
+            for lid in n["psd"]:
+                for layer, _ in _spec_walk(idx.get(lid)):
+                    b = _spec_box(layer)
+                    if b and D._thin(b) and D._SCROLLBAR.search(_words(layer["name"])) and layer.get("visible", True):
+                        sbars.append((b, None))
+                        bars.append({"id": layer["id"], "name": "scrollbar",
+                                     "note": f"guess: scrollbar art baked into {n['id']}: cut alone so the draft "
+                                             "leaves it out (the project styles the scrollbar)"})
+        art = {id(x) for _, own in sbars if own is not None for x in D._walk([own])}
+        for sb, own in sbars:
+            vertical = sb[3] > sb[2]
+            a, c = (0, 1) if vertical else (1, 0)
+
+            def in_span(b, sb=sb, c=c) -> bool:
+                return b[c] >= sb[c] - 8 and b[c] + b[2 + c] <= sb[c] + sb[2 + c] + 8
+            # leaves along the bar, before it, not the frame it is drawn on, and not part of a group that reaches
+            # outside the bar's span (a tab label above the list)
+            content = [n for n in nodes if id(n) not in art and n["type"] != "group" and n.get("box")
+                       and _beyond(sb, n["box"]) != (0.0, 0.0) and in_span(n["box"])
+                       and n["box"][a] + n["box"][2 + a] <= sb[a] + 4
+                       and (parent.get(id(n)) is None or in_span(parent[id(n)]["box"]))]
+            if not any(sb[a] - (n["box"][a] + n["box"][2 + a]) <= 200 for n in content):
+                continue
+            axis = "y" if vertical else "x"
+            def chain(n):
+                out_, p = [], parent.get(id(n))
+                while p is not None:
+                    out_.append(p)
+                    p = parent.get(id(p))
+                return out_
+            common = [p for p in chain(content[0]) if all(any(p is q for q in chain(n)) for n in content[1:])]
+            g = common[0] if common else None  # the deepest group holding all of it
+            why = f"content beside the scrollbar at {[round(v) for v in sb]}"
+            if g is not None:
+                add(g["id"], axis, why)
+            elif popup_unit:
+                add(name, axis, why + ": the popup content scrolls")
+            else:
+                ask(content[0].get("id", "?"), "content beside a scrollbar", axis,
+                    f"{why}; it is not one PSD group: group it in the PSD or say which group scrolls.")
+        # 3. lists: past the popup panel, or a history-like list in a popup
+        panel = popup.parts(u, {})["panel"] if popup_unit else None
+        for _container, items in found_by.get(name, []):
+            iu = D.union([k["box"] for k in items])
+            cx = [k["box"][0] + k["box"][2] / 2 for k in items]
+            cy = [k["box"][1] + k["box"][3] / 2 for k in items]
+            vertical = max(cy) - min(cy) >= max(cx) - min(cx)
+            axis = "y" if vertical else "x"
+            last = items[-1]["id"]  # the last item: a header row detected as the first item never decides it
+            label = f"list of {len(items)} {items[0]['type']}s"
+            if panel is not None and max(_beyond(iu, panel["box"])) > 8:
+                add(last, axis, f"{label} goes past the popup panel (a list item id: the list scrolls)")
+            elif popup_unit and vertical and len(items) >= 4 and _LIST_SCROLL.search(words):
+                add(last, "y", f"{label} in a history / ranking popup, more rows come from the API (a list item "
+                               "id: the list scrolls)")
+            elif popup_unit and vertical and len(items) >= 4 and items[0]["type"] == "group":
+                ask(last, label, "y", "a long list of rows in a popup; more rows may come from the API.")
+            elif not vertical and len(items) >= 6 and iu[2] >= 0.6 * u["size"][0]:
+                ask(last, label, "x", "a long horizontal ribbon; more items may come than fit.")
+        # 4. long text (rules) in a popup or on a panel
+        for n in nodes:
+            if n["type"] != "text" or not n.get("id"):
+                continue
+            lh = float(re.match(r"[\d.]+", n["css"].get("line-height", "0") or "0").group() or 0) or _font(n)
+            lines = max(n["content"].count("\n") + 1, round(n["box"][3] / lh) if lh else 1)
+            if lines < 6 or len(n["content"]) < 150:
+                continue
+            panelled = popup_unit or any(o["type"] in ("image", "box") and o is not n and o.get("box")
+                                         and _beyond(n["box"], o["box"]) == (0.0, 0.0) for o in nodes)
+            if panelled:
+                add(n["id"], "y", f"long text ({lines} lines) in a fixed panel")
+        # masked content baked into an image / clipped content past its base: questions only
+        for n in nodes:
+            if n["type"] != "image" or not isinstance(n.get("psd"), list):
+                continue
+            for lid in n["psd"]:
+                for layer, _ in _spec_walk(idx.get(lid)):
+                    if layer.get("kind") == "group" and layer.get("mask") and layer.get("children"):
+                        inner = _spec_box({"kind": "group", "children": layer["children"]})
+                        own = _spec_box(layer)
+                        if inner and own and max(_beyond(inner, own)) > 8:
+                            ask(f"#{layer['id']}", f"{layer['name'][:30]!r}, baked into {n['id']}", "y",
+                                "its content goes past its mask; split it to build it as a scroll box.")
+        if out:
+            guesses[name] = out
+    return guesses, questions, bars
+
+
+def _spec_walk(layer: dict | None):
+    if layer is None:
+        return
+    yield layer, None
+    for c in layer.get("children", []):
+        yield from _spec_walk(c)
+
+
+_ITEM = re.compile(r"(?i)\b(badge|icon|avatar|reward|item|qua|gift|rank|check|coin|gem|ticket|player|flag)\b|^\d{5,}$")
 
 
 def _split_guesses(units: list[dict], idx: dict[int, dict], limit: int = 60) -> list[dict]:
@@ -577,22 +764,49 @@ def task_text(out: Path, req_path: Path, answer_hint: str, prefilled: bool = Fal
 def validate(out: Path, data: dict) -> list[str]:
     """Problems in a mapping (unknown units/element ids). Empty list = ok."""
     units = {u["unit"]: u for u in load_units(out)}
-    ids = {}
+    ids, types = {}, {}
     for name, u in units.items():
-        s = set()
+        s: set = set()
 
-        def walk(nodes, s=s):
+        def walk(nodes, s=s, name=name):
             for n in nodes:
                 if n.get("id"):
                     s.add(n["id"])
+                    types[(name, n["id"])] = n["type"]
                 walk(n.get("children", []))
         walk(u["tree"])
         ids[name] = s
     probs = []
-    for sec in ("units", "elements", "lists", "animations", "header"):
+    for sec in ("units", "elements", "lists", "animations", "header", "scroll", "images"):
         for name in data.get(sec, {}):
             if name not in units:
                 probs.append(f"{sec}: unknown unit {name!r}")
+    for name, entries in data.get("scroll", {}).items():
+        if not isinstance(entries, list):
+            probs.append(f"scroll.{name}: expected a list of {{\"id\", \"axis\": \"y\"|\"x\", \"note\"}}")
+            continue
+        role = data.get("units", {}).get(name, {}).get("role")
+        for e in entries:
+            if not isinstance(e, dict) or not isinstance(e.get("id"), str):
+                probs.append(f"scroll.{name}: entry {e!r} needs an \"id\" (group or element id)")
+                continue
+            if e["id"] == name and role not in ("modal", "alert"):
+                probs.append(f"scroll.{name}: the whole unit scrolls only in a popup (the popup content); name the "
+                             "group or element that scrolls")
+            elif e["id"] != name and name in ids and e["id"] not in ids[name]:
+                probs.append(f"scroll.{name}: unknown element id {e['id']!r}")
+            if e.get("axis", "y") not in ("y", "x"):
+                probs.append(f"scroll.{name}.{e['id']}: axis {e.get('axis')!r} (y|x)")
+    for name, imgs in data.get("images", {}).items():
+        if not isinstance(imgs, dict):
+            probs.append(f"images.{name}: expected {{\"<image id>\": \"content\"|\"decor\"}}")
+            continue
+        for iid, kind in imgs.items():
+            if name in ids and types.get((name, iid)) not in ("image", "svg"):
+                probs.append(f"images.{name}: {iid!r} is not an image of the unit"
+                             + (f" (it is a {types[(name, iid)]})" if (name, iid) in types else ""))
+            if kind not in ("content", "decor"):
+                probs.append(f"images.{name}.{iid}: {kind!r} (content|decor)")
     for name, els in data.get("elements", {}).items():
         for eid in els:
             if name in ids and eid not in ids[name]:

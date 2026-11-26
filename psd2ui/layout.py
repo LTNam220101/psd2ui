@@ -42,6 +42,10 @@ Coordinates are px on the {w}x{h} stage; box = [x, y, width, height].
 - field (optional): the element shows data from the API; list (optional): the element is one instance of a repeated item.
 - motion (optional): the planned animation for this element or group (see Motion rules).
 - header (optional): the persistent site header (logo, nav tabs, user info, rules/history buttons).
+- image (images/svgs): "content" (a meaningful picture: item, icon, avatar, reward, data) or "decor" (background, frame,
+  panel, ornament, large artwork, button art under a text label).
+- scroll (optional): "y" / "x": this group/element scrolls (history table, rules text, long list, ribbon). Scrollbar
+  art drawn next to it is not in this list: the project styles the scrollbar.
 
 Output exactly two fenced code blocks and nothing else: first ```html, then ```css.
 
@@ -50,8 +54,9 @@ HTML rules:
   Allowed attributes: class, src, alt, data-psd, data-field, data-list, data-anim, data-header. No inline styles, scripts or comments.
 - Groups that carry `motion` (or that you animate) become one wrapper element around their children.
 - Every element of the JSON appears exactly once. Text elements carry data-psd="<psd>" and the exact text (\\n -> <br>).
-- Images: an element whose class sets width/height to the box size and
-  `background: url('<src>') no-repeat; background-size: 100% 100%;`.
+- Images: "content" images are `<img class="…" src="<src>" alt="<name or field>">` with the box size and
+  `object-fit: contain`; "decor" images are an element (or the container they sit under) whose class sets
+  `background: url('<src>') no-repeat; background-size: 100% 100%;` at the box size.
 - Elements with `field` carry data-field="<field>". Elements of one `list` are built as identical items (same classes,
   same inner structure) inside one container carrying data-list="<list>", laid out with flex/grid and `gap`.
 - Interactive things named in the requirement (buttons, tabs, links) are <button> / <a>.
@@ -63,11 +68,16 @@ CSS rules:
 - Class selectors only (plus :hover/:active/::before/::after on them): no tag, id or universal selectors, which in
   CSS modules leak to the whole app. Reset buttons on their own class (border: 0; padding: 0; background-color: transparent).
 - `.stage {{ position: relative; width: {w}px; height: {h}px; overflow: hidden; }}`{bg_rule}
-- Structure with Flexbox or Grid: siblings aligned in a row / column / grid (shared top, left or centre line, regular
-  gaps) go in a flex or grid container with `gap`; content inside a panel or button is placed by that container's
-  padding and alignment (e.g. a label centred on a button image: the button is a flex container with centred items).
-- position: absolute only for decorations overlapping other content or elements with no alignment relation, and then
-  relative to the nearest containing component, not the stage, when inside a group.
+- Layout in flow: siblings stacked or aligned in a row / column / grid go in a flex (or grid) container; gaps are
+  `gap` when equal, else margins; offsets inside a container are its `padding` and the children's margins; centred
+  things use align-items / align-self. Content inside a panel or button is placed by that container's padding and
+  alignment (a label centred on a button image: the button is a flex container with centred items, the image its
+  background). Keep every box at its size, so the flow reproduces the design exactly.
+- position: absolute only where elements genuinely overlap (a badge over a card, a decoration over content, text
+  over its button art when they are not one container), relative to the nearest containing component, not the stage.
+- An element with `scroll` is a scroll container: the size it has in the design (the visible part), `overflow-y: auto`
+  (y) or `overflow-x: auto` (x), its children in flow inside so the content beyond the box is reachable. In a large
+  popup (frame mode) the content area scrolls already: do not add a second scroll container there.
 - Match every image box within 1px and every text ink box within 2px. When a draft (round_0.md) exists, keep its
   text positions: they are computed from the font's real metrics, not from the ink box centre.
 - A text with `transform` is rotated/skewed in the PSD: lay it out at `unrotated_box` (as if not rotated), then apply
@@ -113,25 +123,35 @@ def parse(text: str) -> tuple[str, str]:
 
 
 def llm_elements(nodes: list[dict], font_table: dict, missing: set[str], fields: dict | None = None,
-                 lists: dict | None = None, anims: dict | None = None, header: str | None = None) -> list[dict]:
+                 lists: dict | None = None, anims: dict | None = None, header: str | None = None, *,
+                 kinds: dict | None = None, scroll: dict | None = None, drop: set | None = None) -> list[dict]:
     """Manifest tree -> element list for the model. fields/lists/anims: element id -> data field / list / motion;
-    header: id of the persistent header (mapping "header")."""
+    header: id of the persistent header (mapping "header"); kinds: image id -> content | decor; scroll: id -> axis;
+    drop: scrollbar art left out."""
     fields, lists, anims = fields or {}, lists or {}, anims or {}
+    kinds, scroll, drop = kinds or {}, scroll or {}, drop or set()
     out = []
     for n in nodes:
         t = n["type"]
         e = None
+        if n.get("id") in drop:
+            continue
         if t == "group":
-            kids = llm_elements(n["children"], font_table, missing, fields, lists, anims, header)
+            kids = llm_elements(n["children"], font_table, missing, fields, lists, anims, header, kinds=kinds,
+                                scroll=scroll, drop=drop)
             if kids:
                 g = {"group": n["name"], "id": n.get("id"), "box": n["box"], "children": kids}
                 if n.get("id") in anims:
                     g["motion"] = anims[n["id"]]
                 if header is not None and n.get("id") == header:
                     g["header"] = True
+                if n.get("id") in scroll:
+                    g["scroll"] = scroll[n["id"]]
                 out.append(g)
         elif t in ("image", "svg") and not n.get("error"):
             e = {"id": n["id"], "type": t, "src": n["file"], "box": n["box"], "z": n["z"]}
+            if n["id"] in kinds:
+                e["image"] = kinds[n["id"]]
         elif t == "box":
             e = {"id": n["id"], "type": "box", "box": n["box"], "css": n["css"], "z": n["z"]}
         elif t == "text":
@@ -158,6 +178,8 @@ def llm_elements(nodes: list[dict], font_table: dict, missing: set[str], fields:
                 e["motion"] = anims[e["id"]]
             if header is not None and e["id"] == header:
                 e["header"] = True
+            if e["id"] in scroll:
+                e["scroll"] = scroll[e["id"]]
             out.append(e)
     return out
 
@@ -242,7 +264,14 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
     lists = {eid: lst["field"] for lst in mp.get("lists", {}).get(unit, []) for eid in lst.get("elements", [])}
     anims = {eid: {k: v for k, v in a.items() if k != "note"} for eid, a in mp.get("animations", {}).get(unit, {}).items()}
     missing: set[str] = set()
-    elements = llm_elements(manifest["tree"], font_table, missing, fields, lists, anims, mp.get("header", {}).get(unit))
+    from . import draft as D
+    drop = D.dropped_scrollbars(manifest, mp, unit)
+    kinds_of = D.Draft(manifest, font_table, mp, unit)
+    kinds = {n["id"]: kinds_of.image_kind(n)[0] for n in _walk(manifest["tree"])
+             if n["type"] in ("image", "svg") and n.get("id")}
+    scroll = {e["id"]: e.get("axis", "y") for e in mp.get("scroll", {}).get(unit, []) if isinstance(e, dict)}
+    elements = llm_elements(manifest["tree"], font_table, missing, fields, lists, anims, mp.get("header", {}).get(unit),
+                            kinds=kinds, scroll=scroll, drop=drop)
     bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
     (ldir / "input.json").write_text(json.dumps(elements, ensure_ascii=False, indent=1), encoding="utf-8")
     faces = [fonts.lookup(font_table, n["font_postscript"])[0]
@@ -253,6 +282,8 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
 
     ref = Path(manifest["reference"])
     targets = compare.targets_from_manifest(manifest, font_table)
+    if drop:  # scrollbar art is not built: the project styles the scrollbar
+        targets = (targets[0], [r for r in targets[1] if r["id"] not in drop])
     bg_rule = (f"\n- `.stage` also gets `background: url('{bg['file']}') no-repeat; background-size: 100% 100%;`"
                if bg else "")
     ctx = context_text(unit, requirement, mp)
@@ -286,7 +317,6 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
                                                        for r in rounds)
         make_draft = draft and (not rounds or stale)
         if make_draft:
-            from . import draft as D
             if pop:
                 html, css, notes = popup.draft(manifest, plan, plans["theme"], mp, unit, font_table)
             else:
@@ -298,12 +328,13 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
                                                      encoding="utf-8")
             for nt in notes:
                 log(f"[{unit}] draft: {nt}")
-            task += (f"\n---\nA generated draft is in `{ldir / 'llm' / f'round_{n0}.md'}`: exact positions (absolute inside "
-                     "PSD-group containers, flex for evenly spaced rows/columns), text placed with the font metrics, "
-                     "mapping attributes and motion already applied. It has been checked: read "
-                     f"`{ldir / 'FIX.md'}`. Improve it into round_{n0 + 1}.md: semantic BEM names, components and flex/grid "
-                     "where elements form rows, columns or lists, <button>/<a> for interactive things; keep every "
-                     f"check green. Then run `{check_cmd}`.\n")
+            task += (f"\n---\nA generated draft is in `{ldir / 'llm' / f'round_{n0}.md'}`: flow layout (flex columns/rows "
+                     "with padding, gap and margins; absolute only for overlapping elements), exact boxes, text placed "
+                     "with the font metrics, content images as <img>, decor as backgrounds, scroll containers, mapping "
+                     f"attributes and motion already applied. It has been checked: read `{ldir / 'FIX.md'}`. Improve it "
+                     f"into round_{n0 + 1}.md: semantic BEM names, components, <button>/<a> for interactive things, "
+                     "grid where a block reads better as one; keep the flow and every check green. Then run "
+                     f"`{check_cmd}`.\n")
         else:
             task += (f"\n---\nOpen the image first. Write your answer (the ```html and ```css blocks) to "
                      f"`{ldir / 'llm' / 'round_0.md'}`, then run `{check_cmd}` and follow `{ldir / 'FIX.md'}`.\n")

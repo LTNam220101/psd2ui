@@ -678,14 +678,22 @@ def draft(manifest: dict, plan: dict, theme: dict, mp: dict, unit: str, font_tab
     popup's own content in `.popup-body`, laid out by the page draft relative to the content area. Texts are <div>s
     so the base tag rules (`.ReactModal__Content p`, `.modal-content span`, `h2`) never apply to them."""
     role, slug, atype = info(unit, mp)
-    d = D.Draft(manifest, font_table, mp, unit, text_tag="div")
+    host = role == "modal" and plan["class"] == "large"  # the large modal's content area scrolls (haveScroll)
+    d = D.Draft(manifest, font_table, mp, unit, text_tag="div", scroll_host=host)
     d.used |= {c.lower() for c in THEME_CLASSES} | {BODY}
     nodes = prune(manifest["tree"], set(plan["exclude"]))
     ox, oy = plan["origin"]
     aw, ah = plan["area"][2:]
-    body = d.emit(nodes, ox, oy, 4)
-    css = [*d.keyframes.values(), _rule(f".{BODY}", {"position": "relative", "width": _px(aw), "height": _px(ah)}),
-           *d.css]
+    slot = d.slot()
+    body, decls, _ = d.emit_children(nodes, [ox, oy, aw, ah], 4, BODY, backdrop=False)
+    decls["position"] = "relative"
+    if not host and any(e.get("id") == unit for e in mp.get("scroll", {}).get(unit, [])):
+        axis = next(e.get("axis", "y") for e in mp["scroll"][unit] if e.get("id") == unit)
+        decls.update(D._overflow(axis))
+        d.notes.append(f"scroll: the popup content ({axis}) in .{BODY}")
+    d.fill(slot, f".{BODY}", {"position": "relative", "width": _px(aw), "height": _px(ah), **decls})
+    css = [*d.keyframes.values(), *d.css]
+    d.notes[:0] = d.summary()
     t = theme[plan["class"]]
     title = plan["title"]["text"] if plan["title"] and plan["title"]["themed"] else None
     title_html = "<br>".join(D._esc(x) for x in title.split("\n")) if title else None

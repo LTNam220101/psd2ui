@@ -124,7 +124,9 @@ found by the probe, open questions.
 - **Query keys are exact**: the same key the query was issued with (`['get', path, init]` for openapi-react-query, the
   generated `xxxQueryKey()` for hey-api).
 - **Data sourcing only.** Keep the create-ui markup, classes and layout; change data, handlers and disabled/loading
-  states.
+  states. API rows render with `.map()` inside the existing list wrapper (flow + `gap`, never absolute copies); a list
+  that can grow stays inside its scroll container (fixed size + `overflow: auto`, or the modal's `haveScroll`); API
+  images go in the `<img>` (`src={item.image}`, `object-fit: contain`), never in a CSS background.
 - **The cookie is a secret**: environment only, never in files, commits, mocks or reports.
 
 ## Common mistakes

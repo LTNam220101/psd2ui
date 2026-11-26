@@ -1,6 +1,7 @@
 """Regression tests for the pure logic of psd2ui (no Photoshop, no browser, no PSD files)."""
 
 import json
+import re
 
 import pytest
 
@@ -201,7 +202,7 @@ def _img(i, x, y, w=100, h=50):
     return {"type": "image", "id": f"i{i}", "file": f"assets/i{i}.png", "box": [x, y, w, h], "z": i}
 
 
-def test_draft_turns_evenly_spaced_siblings_into_flex_and_keeps_exact_boxes():
+def test_draft_lays_siblings_out_in_flow_and_keeps_exact_boxes():
     from psd2ui import draft
     row = {"type": "group", "id": "g1", "name": "Tabs", "box": [10, 20, 340, 50],
            "children": [_img(1, 130, 20), _img(2, 10, 20), _img(3, 250, 20)]}   # out of order, 20 px gaps
@@ -210,7 +211,71 @@ def test_draft_turns_evenly_spaced_siblings_into_flex_and_keeps_exact_boxes():
     html, css, _ = draft.build(manifest, {}, {}, "u")
     assert "display: flex; flex-direction: row; gap: 20px;" in css
     assert html.index('class="i2"') < html.index('class="i1"') < html.index('class="i3"')  # DOM in visual order
-    assert ".i4 { position: absolute; left: 600px; top: 500px; width: 80px; height: 80px;" in css
+    assert "position: absolute" not in css                                 # nothing overlaps: all in flow
+    # the stage is a column: the row at padding 20/10, the lone image 430 px under it and 590 px to the right
+    stage = css.split(".stage {")[1].split("}")[0]
+    assert "padding: 20px 1240px 500px 10px;" in stage and "gap: 430px;" in stage
+    assert ".i4 { margin-left: 590px; width: 80px; height: 80px;" in css
+
+
+def test_xy_cut_stacks_rows_and_rows_of_rows():
+    from psd2ui import draft
+    boxes = [[0, 0, 300, 40],                                     # 0 title
+             [0, 60, 90, 90], [100, 60, 90, 90], [200, 60, 90, 90],  # 1-3 a row of cards
+             [0, 170, 140, 20], [0, 200, 140, 20],                # 4-5 a column on the left
+             [160, 170, 140, 50]]                                 # 6 next to it
+    assert draft.xy_cut(boxes) == ("column", [0, ("row", [1, 2, 3]), ("row", [("column", [4, 5]), 6])])
+    # neighbours whose glows overlap by a few px still follow each other
+    assert draft.xy_cut([[0, 0, 100, 50], [96, 0, 100, 50]]) == ("row", [0, 1])
+    # a pinwheel separates along neither axis
+    pin = [[0, 0, 60, 20], [60, 0, 20, 60], [20, 60, 60, 20], [0, 20, 20, 60]]
+    assert draft.xy_cut(pin)[0] == "abs"
+
+
+def test_partition_sends_the_overlapping_lower_rank_element_to_overlay():
+    from psd2ui import draft
+    card = {"box": [0, 0, 200, 300], "rank": 2, "z": 5}
+    badge = {"box": [170, -10, 40, 40], "rank": 2, "z": 9}     # content over a card: the topmost goes
+    title = {"box": [0, 320, 200, 30], "rank": 3, "z": 1}
+    assert draft.partition([card, badge, title]) == ([0, 2], [1])
+    art = {"box": [0, 0, 300, 80], "rank": 0, "z": 1}           # button art under its label: the art goes
+    label = {"box": [50, 20, 200, 40], "rank": 3, "z": 2}
+    glow = {"box": [295, 0, 100, 80], "rank": 0, "z": 3}        # 5 px of glow overlap: still in flow
+    assert draft.partition([art, label, glow]) == ([1, 2], [0])
+    assert draft.partition([{**title, "force": True}]) == ([], [0])  # the header is always an overlay
+
+
+def test_stack_turns_offsets_into_padding_gap_margins_and_alignment():
+    from psd2ui import draft
+    box = [0, 0, 400, 300]
+    c, k = draft.stack("column", box, [[100, 20, 200, 50], [100, 90, 200, 50], [100, 160, 200, 50]])
+    assert c["padding"] == "20px 100px 90px 100px" and c["gap"] == "20px" and c["align-items"] == "flex-start"
+    assert k == [{}, {}, {}]
+    c, k = draft.stack("column", box, [[0, 0, 400, 40], [150, 60, 100, 40], [20, 130, 50, 40]])
+    assert "gap" not in c and k[1] == {"margin-top": "20px", "align-self": "center"}  # centred one: align-self
+    assert k[2] == {"margin-top": "30px", "margin-left": "20px"}
+    c, _ = draft.stack("row", [0, 0, 300, 100], [[0, 10, 100, 80], [150, 30, 100, 40]], pad=False)
+    assert c["align-items"] == "center" and "padding" not in c and c["gap"] == "50px"
+    c, k = draft.stack("row", [0, 0, 300, 100], [[0, 0, 100, 100], [96, 0, 100, 100]], pad=False)
+    assert "gap" not in c and k[1]["margin-left"] == "-4px"          # overlapping glows: a negative margin
+    _, k = draft.stack("column", [0, 0, 100, 100], [[0, 0, 100, 80], [0, 90, 100, 80]])  # scroll content
+    assert all(d["flex-shrink"] == "0" for d in k)
+
+
+def test_draft_puts_overlays_absolute_in_their_group_and_keeps_paint_order():
+    from psd2ui import draft
+    card = {"type": "group", "id": "g1", "name": "card", "box": [100, 100, 220, 320], "children": [
+        _img(1, 100, 100, 200, 300), _img(2, 280, 100, 40, 40),
+        {"type": "text", "id": "t1", "psd": 1, "z": 3, "box": [120, 410, 100, 20], "content": "Name",
+         "font_postscript": "X", "css": {"font-size": "20px", "line-height": "20px", "color": "#fff"}}]}
+    card["children"][0]["name"] = "reward"   # the card picture: content
+    card["children"][1]["name"] = "badge"
+    html, css, _ = draft.build({"size": [1920, 1080], "tree": [card]}, {}, {}, "u")
+    assert ".i2 { position: absolute; left: 180px; top: 0px;" in css    # the badge, relative to the card
+    assert css.count("position: absolute") == 1
+    assert "gap: 10px;" in css.split(".card {")[1].split("}")[0]        # the card picture, then its name
+    assert "position: relative" in css.split(".card {")[1].split("}")[0]  # containing block of its overlay
+    assert html.index('class="i1"') < html.index('class="i2"')          # badge painted after the card
 
 
 def test_draft_applies_mapping_fields_lists_and_motion():
@@ -221,8 +286,57 @@ def test_draft_applies_mapping_fields_lists_and_motion():
     mp = {"lists": {"u": [{"field": "rewards", "elements": ["i0", "i1", "i2"]}]},
           "animations": {"u": {"g9": {"preset": "float", "trigger": "idle", "delay": 0.3}}}}
     html, css, _ = draft.build(manifest, {}, mp, "u")
-    assert 'data-list="rewards"' in html and 'data-anim="float"' in html
+    assert 'class="rewards" data-list="rewards"' in html and 'data-anim="float"' in html
     assert "@keyframes float" in css and "animation-delay: 0.3s" in css
+
+
+def test_draft_images_are_img_for_content_and_backgrounds_for_decor():
+    from psd2ui import draft
+    tree = [_img(1, 0, 0, 1920, 1080), _img(2, 100, 100, 80, 80), _img(3, 300, 100, 300, 80),
+            {"type": "text", "id": "t1", "psd": 1, "z": 9, "box": [350, 120, 200, 40], "content": "Play",
+             "font_postscript": "X", "css": {"font-size": "40px", "line-height": "40px", "color": "#fff"}},
+            _img(4, 700, 100, 80, 80), _img(5, 900, 100, 80, 80), _img(6, 1000, 100, 1500, 900)]
+    for n, name in zip(tree, ["art", "reward icon", "btn", None, "frame", "decor star", "gift"]):
+        if name:
+            n["name"] = name
+    tree[5]["psd"] = [77]
+    mp = {"split": [{"id": 77, "name": "star"}], "images": {"u": {"i4": "content"}}}
+    html, css, notes = draft.build({"size": [1920, 1080], "tree": tree}, {}, mp, "u")
+    imgs = set(re.findall(r'<img class="(i\d)" src="assets/i\d.png" alt="([^"]*)"', html))
+    assert imgs == {("i2", "reward icon"), ("i4", "frame"), ("i5", "decor star")}  # item name, override, split
+    assert ".i2 {" in css and "object-fit: contain" in css.split(".i2 {")[1].split("}")[0]
+    for decor in ("i1", "i3", "i6"):                       # large art, button art under its label, large "gift"
+        assert f"url('assets/{decor}.png')" in css and f'<img class="{decor}"' not in html
+    assert any("3 <img>" in n and "3 CSS background" in n for n in notes)
+    assert any("i6 decor: item-like name but large" in n for n in notes)
+
+
+def test_draft_scroll_container_keeps_the_visible_box_and_drops_scrollbar_art():
+    from psd2ui import draft
+    rows = [_img(i, 100, 100 + 60 * i, 400, 50) for i in range(6)]           # 6 rows, the mask shows 3.5
+    table = {"type": "group", "id": "g5", "name": "table", "box": [100, 100, 400, 200], "children": rows}
+    bar = _img(9, 520, 100, 8, 200)
+    bar["name"] = "scroll"
+    mp = {"scroll": {"u": [{"id": "g5", "axis": "y"}]}}
+    html, css, notes = draft.build({"size": [1920, 1080], "tree": [table, bar]}, {}, mp, "u")
+    rule = css.split(".table {")[1].split("}")[0]
+    assert "height: 200px;" in rule and "overflow-y: auto;" in rule and "overflow-x: hidden;" in rule
+    assert css.count("flex-shrink: 0") == 6                    # the rows beyond the box keep their size
+    assert "i9" not in html and any("scrollbar art left out" in n and "i9" in n for n in notes)
+    # a list item id: the list's own wrapper scrolls, the header above it stays
+    head = _img(8, 100, 40, 400, 50)
+    body = {"type": "group", "id": "g6", "name": "history", "box": [100, 40, 400, 410], "children": [head, *rows]}
+    mp = {"lists": {"u": [{"field": "rows", "elements": [r["id"] for r in rows]}]},
+          "scroll": {"u": [{"id": "i5", "axis": "y"}]}}
+    html, css, _ = draft.build({"size": [1920, 1080], "tree": [body]}, {}, mp, "u")
+    wrapper = re.search(r'<div class="([\w-]+)" data-list="rows">', html).group(1)
+    assert "overflow-y: auto" in css.split(f".{wrapper} {{")[1].split("}")[0]
+    assert "overflow" not in css.split(".history {")[1].split("}")[0]
+    # in a large modal (haveScroll) the content area scrolls: no second scroll box
+    d = draft.Draft({"size": [1920, 1080], "tree": [table]}, {}, {"scroll": {"u": [{"id": "g5"}]}}, "u",
+                    scroll_host=True)
+    d.emit_children([table], [0, 0, 1920, 1080], 1, "body", backdrop=False)
+    assert not any("overflow" in r for r in d.css) and any("no second scroll box" in n for n in d.summary())
 
 
 def test_text_without_font_file_is_centred_on_its_ink_box():
@@ -475,6 +589,62 @@ def test_prefill_lists_need_regular_spacing_and_skip_navigation():
     assert [k["id"] for _, items in mapping._lists(grid, []) for k in items] == ["c00", "c01", "c02", "c10", "c11", "c12"]
 
 
+def test_prefill_scroll_guesses_masks_scrollbars_lists_and_long_texts():
+    rows = lambda gid, x, n, y0=300: [_g(f"{gid}r{i}", "row", [x, y0 + 80 * i, 800, 70],
+                                         [_i(f"{gid}b{i}", "row bg", [x, y0 + 80 * i, 800, 70]),
+                                          _t(f"{gid}t{i}", "24/10 19:12", [x + 20, y0 + 80 * i + 20, 150, 25])])
+                                      for i in range(n)]
+    masked = {**_g("g10", "Group 11", [400, 300, 800, 300], rows("m", 400, 4)), "psd": 10}
+    page = {"unit": "ev", "kind": "screen", "tree": [
+        masked,
+        _g("g20", "table", [400, 650, 800, 300], rows("s", 400, 4, 650)),
+        _i("track", "Rectangle 5", [1250, 650, 10, 300]), _i("thumb", "Rectangle 5 copy", [1250, 700, 10, 60]),
+        _g("g30", "milestones", [100, 980, 1700, 60],
+           [_i(f"ms{i}", "node", [100 + 240 * i, 980, 60, 60]) for i in range(8)])]}
+    hist = {"unit": "ev__lich_su", "kind": "state", "tree": [
+        _i("panel", "popup", [300, 100, 1300, 700]), _t("title", "Lịch sử", [850, 130, 200, 50]),
+        _g("g40", "rows", [400, 250, 800, 390], rows("h", 400, 5, 250))]}
+    rules = {"unit": "ev__the_le", "kind": "state", "tree": [
+        _i("panel2", "popup", [300, 100, 1300, 700]),
+        {**_t("t9", "Lorem ipsum dolor sit amet. " * 12, [400, 250, 1100, 400]),
+         "css": {"font-size": "30px", "line-height": "40px"}}]}
+    spec_layers = [{"id": 10, "name": "Group 11", "kind": "group", "visible": True, "mask": True, "children": [
+        {"id": 11 + i, "name": "row", "kind": "pixel", "visible": True, "x": 400, "y": 300 + 80 * i, "w": 800, "h": 70}
+        for i in range(5)]}]                                     # 5 rows behind a mask that shows 3.75
+    roles = {"ev": {"role": "screen"}, "ev__lich_su": {"role": "modal"}, "ev__the_le": {"role": "modal"}}
+    units = [page, hist, rules]
+    for u in units:
+        u["size"] = [1920, 1080]
+    found = {u["unit"]: mapping._lists(u["tree"], []) for u in units}
+    guesses, questions, bars = mapping._scroll_guesses(units, {10: spec_layers[0]}, roles, found)
+    got = {(u, e["id"], e["axis"]) for u, es in guesses.items() for e in es}
+    assert ("ev", "g10", "y") in got                         # the mask cuts its content
+    assert ("ev", "g20", "y") in got                         # rows beside a track + shorter thumb
+    assert ("ev__lich_su", "hr4", "y") in got                # a history list: its (last) item id = the list
+    assert ("ev__the_le", "t9", "y") in got                  # rules text in a popup
+    assert not any(e[1].startswith("ms") for e in got) and bars == []
+    assert any(q.startswith("Is ms7 (list of 8 images) in ev scrollable (x)?") for q in questions)
+
+
+def test_validate_checks_scroll_and_images(tmp_path):
+    _units(tmp_path, {"unit": "a", "kind": "screen", "tree": [_g("g1", "list", [0, 0, 10, 10], [_i("i1", "x", [0, 0, 10, 10])]),
+                                                             _t("t1", "Hi", [0, 20, 10, 10])]},
+           {"unit": "p", "kind": "state", "tree": [_i("i2", "x", [0, 0, 10, 10])]})
+    ok = {"units": {"a": {"role": "screen"}, "p": {"role": "modal"}},
+          "scroll": {"a": [{"id": "g1", "axis": "y"}, {"id": "t1"}], "p": [{"id": "p", "axis": "x"}]},
+          "images": {"a": {"i1": "content"}}}
+    assert mapping.validate(tmp_path, ok) == []
+    bad = {"units": {"a": {"role": "screen"}},
+           "scroll": {"a": [{"id": "g9", "axis": "y"}, {"id": "t1", "axis": "z"}, {"id": "a"}], "zz": []},
+           "images": {"a": {"t1": "content", "i1": "hero"}}}
+    probs = mapping.validate(tmp_path, bad)
+    assert "scroll: unknown unit 'zz'" in probs and "scroll.a: unknown element id 'g9'" in probs
+    assert "scroll.a.t1: axis 'z' (y|x)" in probs
+    assert any(p.startswith("scroll.a: the whole unit scrolls only in a popup") for p in probs)
+    assert "images.a: 't1' is not an image of the unit (it is a text)" in probs
+    assert "images.a.i1: 'hero' (content|decor)" in probs
+
+
 def test_prefill_header_by_repeated_name_and_box_and_no_overwrite(tmp_path):
     bar = lambda gid: _g(gid, "Top", [0, 0, 1920, 100], [_i(f"{gid}l", "logo", [0, 0, 100, 100])])
     _units(tmp_path, {"unit": "a", "kind": "screen", "tree": [bar("g1")]},
@@ -618,10 +788,11 @@ def test_draft_places_rotated_text_unrotated_and_turns_it_around_the_ink_centre(
     rule = next(r for r in rules if r.startswith(".text-"))
     box, _ = draft.line_box(n, {})  # no font file: line box centred on the unrotated ink box
     assert box[:2] == [10, pytest.approx(215 - 12)]
-    assert "left: 0px" in rule and "matrix(0.985, 0.174, -0.174, 0.985, 0, 0)" in rule  # group starts at the text
+    assert "position" not in rule and "matrix(0.985, 0.174, -0.174, 0.985, 0, 0)" in rule  # first in its group
     assert "transform-origin: 60px 12px" in rule  # the ink centre, in the element's own box
-    # siblings keep their place in the group
-    assert "left: 290px; top: 97px;" in next(r for r in rules if r.startswith(".badge "))
+    # siblings keep their place in the group: 73 px under the text's line box, 290 px to the right
+    assert "gap: 73px;" in next(r for r in rules if r.startswith(".card "))
+    assert "margin-left: 290px;" in next(r for r in rules if r.startswith(".badge "))
 
 
 def test_text_check_measures_rotated_text_in_its_frame_and_flags_pivot_and_missing_transform():
