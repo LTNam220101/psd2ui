@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -310,8 +311,20 @@ class Planner:
                 continue
             bb = self.bbox_of(c)
             if not self.vis(c, forced):
-                if c.is_group() and inter(bb, S) >= 0.05 * scr.w * scr.h:
+                state_min = float(os.environ.get("PSD2UI_STATE_MIN", 0.05))
+                if c.is_group() and inter(bb, S) >= state_min * scr.w * scr.h:
                     unit["states"].append(c)
+                elif c.is_group() and not area(bb):
+                    # A hidden folder whose children are all hidden groups ("POP UP": one group per popup) has no
+                    # visible bbox (bbox_of only counts visible-flagged children): every hidden child group big
+                    # enough is its own state; the lineage of the state (see queue below) turns the folder on.
+                    for g in c:
+                        if not g.is_group() or g.kind in P.ADJUSTMENT_KINDS:
+                            continue
+                        if not g.visible and inter(self.bbox_of(g), S) >= state_min * scr.w * scr.h:
+                            unit["states"].append(g)
+                        else:
+                            unit["hidden_skipped"].append({"psd": g.layer_id, "name": g.name})
                 elif c.is_group() or area(bb):
                     unit["hidden_skipped"].append({"psd": c.layer_id, "name": c.name})
                 continue

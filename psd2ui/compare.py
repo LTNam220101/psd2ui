@@ -11,9 +11,11 @@ Uses the installed Google Chrome through Playwright (no browser download needed)
 from __future__ import annotations
 
 import io
+import os
 import json
 import re
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -212,6 +214,12 @@ def _launch(p):
 
 
 def _load(page, url: str) -> None:
+    # Sites behind a login: PSD2UI_COOKIE="name=value; ..." (same format as `api --cookie`) is set on the page's origin.
+    cookie = os.environ.get("PSD2UI_COOKIE")
+    if cookie:
+        origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(url))
+        pairs = [(k.strip(), v.strip()) for k, _, v in (p.partition("=") for p in cookie.split(";")) if k.strip()]
+        page.context.add_cookies([{"name": k, "value": v, "url": origin} for k, v in pairs])
     page.goto(url, wait_until="load", timeout=60000)
     try:  # dev servers keep sockets open (HMR): networkidle may never come
         page.wait_for_load_state("networkidle", timeout=8000)

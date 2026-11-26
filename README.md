@@ -255,6 +255,8 @@ the PSD box. Unresolvable triggers print the exact `--click` to add; explicit fl
 - `units[u].open` = exact steps when no trigger can be resolved: `{"route": "/", "steps": ["sel",
   {"click": "sel", "times": 7}, {"js": "window.__debug.openGift()"}, {"wait": 500}]}` (story slides, scroll
   positions, date-gated popups). `map --check` validates it.
+- Pages behind a login: set `PSD2UI_COOKIE="name=value; ..."` in the environment; every capture sets it on the app's
+  origin before loading (never put the cookie in a file).
 - Texts mapped as data (`elements` / `lists`) that show other content in the app are noted `dynamic (field)`, not
   reported as NOT FOUND.
 - Popups (frame mode): the popup's own frame / close / button images are checked as the theme's files at the popup's
