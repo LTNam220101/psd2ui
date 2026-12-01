@@ -96,8 +96,8 @@ def _full_stage(n: dict, size) -> bool:
 
 
 def panel(tree: list[dict], size) -> dict | None:
-    """The frame panel of a popup unit: its largest image, a full-stage dim layer left out."""
-    imgs = [n for n, _ in _walk(tree) if n["type"] == "image" and n.get("box") and not _full_stage(n, size)]
+    """The frame panel of a popup unit: its largest image or CSS box, a full-stage dim layer left out."""
+    imgs = [n for n, _ in _walk(tree) if n["type"] in ("image", "box") and n.get("box") and not _full_stage(n, size)]
     return max(imgs, key=lambda n: _area(n["box"]), default=None)
 
 
@@ -218,7 +218,7 @@ def parts(manifest: dict, splits: dict[int, str | None]) -> dict:
     if btn is not None:
         res["why"]["button"] = f"split {BUTTON_NAME}"
     else:
-        cands = [n for n, _ in nodes if n["type"] in ("image", "group") and n is not pan and n is not close
+        cands = [n for n, _ in nodes if n["type"] in ("image", "box", "group") and n is not pan and n is not close
                  and n.get("box") and is_button_name(n.get("name", "")) and "," not in n.get("name", "")
                  and n["box"][1] + n["box"][3] / 2 >= py + 0.6 * ph
                  and abs(n["box"][0] + n["box"][2] / 2 - (px + pw / 2)) <= 0.15 * pw]
@@ -228,10 +228,10 @@ def parts(manifest: dict, splits: dict[int, str | None]) -> dict:
     if btn is not None:
         inner = [n for n, _ in _walk([btn])]
         res["button"] = btn
-        res["button_image"] = max((n for n in inner if n["type"] == "image"), key=lambda n: _area(n["box"]),
+        res["button_image"] = max((n for n in inner if n["type"] in ("image", "box")), key=lambda n: _area(n["box"]),
                                   default=None)
         res["button_text"] = next((n for n in inner if n["type"] == "text"), None)
-        if res["button_text"] is None and btn["type"] == "image":  # a label drawn over the cut button art
+        if res["button_text"] is None and btn["type"] in ("image", "box"):  # a label drawn over the button art
             bx, by, bw, bh = btn["box"]
             res["button_text"] = next((n for n, _ in nodes if n["type"] == "text" and n.get("box")
                                        and bx <= n["box"][0] + n["box"][2] / 2 <= bx + bw
@@ -368,7 +368,7 @@ def prepare(out: Path, mp: dict, font_table: dict, log=print) -> dict | None:
         pb = r["panel"]["box"]
         W, H = r["size"]
         t = {"rep": rep, "why": why + ("" if members[c] else f" (no {c} popup: taken from a look-alike class)"),
-             "frame": {"id": r["panel"]["id"], "file": r["panel"]["file"], "box": pb,
+             "frame": {"id": r["panel"]["id"], **_art(r["panel"]), "box": pb,
                        "offset": [round(pb[0] + pb[2] / 2 - W / 2, 2), round(pb[1] + pb[3] / 2 - H / 2, 2)]},
              "title": _title_theme(r["title"], pb, font_table) if r["title"] else None,
              "close": {"id": r["close"]["id"], "file": r["close"]["file"], "box": _rel(r["close"]["box"], pb)}
@@ -376,7 +376,7 @@ def prepare(out: Path, mp: dict, font_table: dict, log=print) -> dict | None:
              "button": None}
         bi, bt = r["button_image"], r["button_text"]
         if bi is not None:
-            t["button"] = {"id": bi["id"], "file": bi["file"], "box": _rel(bi["box"], pb),
+            t["button"] = {"id": bi["id"], **_art(bi), "box": _rel(bi["box"], pb),
                            "label": _title_style(bt, font_table) if bt else None,
                            "label_box": _rel(D.line_box(bt, font_table)[0], pb) if bt else None}
         # content area: union of the content of the class's popups whose title is the theme title
@@ -437,7 +437,7 @@ def _unit_plan(u: str, manifest: dict, p: dict, t: dict, c: str, role: str, mp: 
     if not _similar(pb[2:], (tw, th), 0.02):
         notes.append(f"own frame {pb[2]:.0f}x{pb[3]:.0f}, shown in the {c} frame {tw:.0f}x{th:.0f}")
     plan = {"class": c, "role": role, "rep": u == t["rep"],
-            "panel": {"id": p["panel"]["id"], "file": p["panel"]["file"], "box": pb},
+            "panel": {"id": p["panel"]["id"], **_art(p["panel"]), "box": pb},
             "dims": [n["id"] for n in p["dims"]],
             "close": {"id": p["close"]["id"], "file": p["close"]["file"]} if p["close"] else None,
             "button": None, "title": None, "notes": notes}
@@ -447,7 +447,7 @@ def _unit_plan(u: str, manifest: dict, p: dict, t: dict, c: str, role: str, mp: 
         bi, bt = p["button_image"], p["button_text"]
         ids = [n["id"] for n, _ in _walk([p["button"]])] + ([bt["id"]] if bt and bt["id"] not in
                                                             {n["id"] for n, _ in _walk([p["button"]])} else [])
-        plan["button"] = {"id": p["button"]["id"], "file": bi["file"] if bi else None,
+        plan["button"] = {"id": p["button"]["id"], "file": bi.get("file") if bi else None,
                           "text": bt["content"] if bt else None, "ids": ids}
         if t["button"] is None:
             notes.append("has a button but the theme frame has none")
@@ -482,7 +482,7 @@ def report(data: dict) -> str:
     for c, t in data["theme"].items():
         f = t["frame"]
         lines += [f"## {c} — {names[c]}", "", f"- representative: `{t['rep']}` ({t['why']})",
-                  f"- frame: `{f['file']}` {f['box'][2]:.0f}x{f['box'][3]:.0f}, centre offset {f['offset']} from "
+                  f"- frame: {_art_text(f)} {f['box'][2]:.0f}x{f['box'][3]:.0f}, centre offset {f['offset']} from "
                   "the stage centre"]
         if t["title"]:
             lines.append(f"- title: {t['title']['text']!r} band {t['title']['box']} "
@@ -491,7 +491,7 @@ def report(data: dict) -> str:
             lines.append("- title: none")
         lines.append(f"- close: `{t['close']['file']}` {t['close']['box']}" if t["close"] else "- close: none found "
                      "(split the close layer as popup_close)")
-        lines.append(f"- button: `{t['button']['file']}` {t['button']['box']}"
+        lines.append(f"- button: {_art_text(t['button'])} {t['button']['box']}"
                      + (" (label is HTML text)" if t["button"]["label"] else " (label baked into the art)")
                      if t["button"] else "- button: none found (split the button layer as popup_button)")
         lines += [f"- content area: {t['area']} — {t['area_from']}", ""]
@@ -522,6 +522,22 @@ def _px(v: float) -> str:
     return "0" if abs(v) < 0.005 else D._px(v)
 
 
+def _art(n: dict) -> dict:
+    """What draws a frame / button: its image file, or the CSS of a CSS box (manifest `box` node)."""
+    return {"file": None, "css": n["css"]} if n["type"] == "box" else {"file": n["file"]}
+
+
+def _art_text(a: dict) -> str:
+    return f"`{a['file']}`" if a.get("file") else "CSS " + "; ".join(f"{k}: {v}" for k, v in a["css"].items())
+
+
+def _art_decls(a: dict) -> dict:
+    """Background declarations of a frame / button: the image, or the CSS box drawn by the element itself."""
+    if a.get("file"):
+        return {"background": _bg(a["file"])}
+    return D.backdrop_css(a["css"]) or {k: v for k, v in a["css"].items() if k != "opacity"}
+
+
 def _bg(file: str) -> str:
     return f"url('{file}') center / 100% 100% no-repeat"
 
@@ -544,7 +560,7 @@ def _label_decls(b: dict) -> dict:
     bx, by, bw, bh = b["box"]
     d = {"display": "flex", "align-items": "center", "justify-content": "center", "box-sizing": "border-box",
          "width": "100%", "height": "100%", "min-width": "0", "margin": "0", "border": "none", "border-radius": "0",
-         "background": _bg(b["file"])}  # explicit resets: the project may style the button elsewhere (_buttons.scss)
+         **_art_decls(b)}  # explicit resets: the project may style the button elsewhere (_buttons.scss)
     if not b["label"]:  # the label is part of the art
         return {**d, "padding": "0", "font-size": "0"}
     lx, ly, lw, lh = b["label_box"]
@@ -568,8 +584,8 @@ def _elements(t: dict, alert: bool) -> dict[str, dict]:
     ox, oy = t["frame"]["offset"]
     out["frame"] = {"left": _px(ox) if abs(ox) >= 0.5 else None, "top": _px(oy) if abs(oy) >= 0.5 else None,
                     "width": _px(W), "height": _px(H), "min-height": None, "max-width": None,
-                    "padding": f"{_px(pt)} {_px(pr)} {_px(pb)} {_px(pl)}", "background": _bg(t["frame"]["file"]),
-                    "border": None, "border-radius": None, "gap": None,
+                    "padding": f"{_px(pt)} {_px(pr)} {_px(pb)} {_px(pl)}", "border": None, "border-radius": None,
+                    **_art_decls(t["frame"]), "gap": None,
                     **({"overflow": "visible"} if sticks_out else {})}
     if not alert:
         out["frame"] = {"position": "relative", **out["frame"]}
@@ -731,10 +747,11 @@ def alias_targets(targets, plan: dict, theme: dict):
     if not targets or not plan or plan.get("class") is None:
         return targets
     t = theme[plan["class"]]
-    alias = {Path(plan["panel"]["file"]).name: Path(t["frame"]["file"]).name}
+    alias = ({Path(plan["panel"]["file"]).name: Path(t["frame"]["file"]).name}
+             if plan["panel"].get("file") and t["frame"].get("file") else {})
     if plan["close"] and t["close"]:
         alias[Path(plan["close"]["file"]).name] = Path(t["close"]["file"]).name
-    if plan["button"] and plan["button"]["file"] and t["button"]:
+    if plan["button"] and plan["button"]["file"] and t["button"] and t["button"].get("file"):
         alias[Path(plan["button"]["file"]).name] = Path(t["button"]["file"]).name
     texts, regions = targets
     dims = set(plan["dims"])

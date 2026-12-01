@@ -27,6 +27,7 @@ from pathlib import Path
 from PIL import Image
 
 from . import compare, fonts, llm, motion, popup
+from . import draft as D
 from . import mapping as M
 
 PROMPT = """You convert a Photoshop design into a static HTML + CSS layout that is pixel-faithful and structurally clean.
@@ -36,7 +37,9 @@ Coordinates are px on the {w}x{h} stage; box = [x, y, width, height].
 - image/svg: `src` is the exported asset; its box is exact (includes shadows and glows). Never scale or crop it.
 - text: `text` is the exact content (\\n = line break); `css` is exact from the PSD (font, size, line-height, colour,
   letter-spacing, transform, shadows, stroke). Its box is the INK bounds of the glyphs, which is smaller than the CSS line box.
-- box: a plain CSS rectangle; use its css as given.
+- box: a panel, bar, button shape, divider or frame drawn with CSS (flat colour / gradient, border, rounded corners,
+  shadows), checked against the PSD render: use its css as given (`box-sizing: border-box` at the box size), never
+  an image for it. A box that is its group's bottom-most child and covers the group can be the group's own background.
 - group: the PSD group that contained these children (a hint for component structure, its box excludes effects).
 - z: stacking order, higher paints above lower.
 - field (optional): the element shows data from the API; list (optional): the element is one instance of a repeated item.
@@ -264,7 +267,6 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
     lists = {eid: lst["field"] for lst in mp.get("lists", {}).get(unit, []) for eid in lst.get("elements", [])}
     anims = {eid: {k: v for k, v in a.items() if k != "note"} for eid, a in mp.get("animations", {}).get(unit, {}).items()}
     missing: set[str] = set()
-    from . import draft as D
     drop = D.dropped_scrollbars(manifest, mp, unit)
     kinds_of = D.Draft(manifest, font_table, mp, unit)
     kinds = {n["id"]: kinds_of.image_kind(n)[0] for n in _walk(manifest["tree"])
@@ -284,8 +286,12 @@ def run_unit(out: Path, unit: str, mode: str, font_table: dict, *, model: str | 
     targets = compare.targets_from_manifest(manifest, font_table)
     if drop:  # scrollbar art is not built: the project styles the scrollbar
         targets = (targets[0], [r for r in targets[1] if r["id"] not in drop])
-    bg_rule = (f"\n- `.stage` also gets `background: url('{bg['file']}') no-repeat; background-size: 100% 100%;`"
-               if bg else "")
+    if bg and bg.get("css"):
+        bg_rule = ("\n- `.stage` also gets `" + "; ".join(f"{k}: {v}" for k, v in D.backdrop_css(bg["css"]).items())
+                   + ";` (the background is drawn with CSS)")
+    else:
+        bg_rule = (f"\n- `.stage` also gets `background: url('{bg['file']}') no-repeat; background-size: 100% 100%;`"
+                   if bg else "")
     ctx = context_text(unit, requirement, mp)
     pop = popup.info(unit, mp)
     plans = popup.load(out) if pop else None

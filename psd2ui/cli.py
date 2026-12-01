@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 from . import compare, extract, fonts, layout, llm, plan, popup, react, render
+from . import draft as D
 from . import mapping as M
 from . import psd as P
 
@@ -310,7 +311,7 @@ def cmd_react(a) -> list[Path]:
             else:
                 manifest = json.loads((out / u / "manifest.json").read_text(encoding="utf-8"))
                 bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
-                stage_bg = "transparent" if bg and shared_bg and same_image(out / bg["file"], out / shared_bg) else None
+                stage_bg = "transparent" if bg and shared_bg and same_background(out, bg, shared_bg) else None
                 cut = react.split_header(html, css)
                 if cut:
                     html, css, h_html, h_css, note = cut
@@ -356,28 +357,44 @@ def cmd_react(a) -> list[Path]:
     if shared_bg:
         blk = rdir / "base_scss" / "background.scss"
         blk.parent.mkdir(parents=True, exist_ok=True)
-        url = f"/images/{Path(shared_bg).name}"
-        # stage: exact (content is aligned to it); body: the same image covering the bands a non-16:9 screen
-        # leaves around the stage. mapping "background": "fit" keeps it inside 1920x1080 (special backgrounds).
-        cover = (f"body {{\n  background: url({url}) center / cover no-repeat;\n}}\n"
-                 if mp.get("background", "cover") == "cover" else "")
-        blk.write_text("// psd2ui:background begin — generated, re-run `psd2ui install` to update\n" + cover
-                       + f"#main-body {{\n  background-image: url({url});\n  background-size: 100% 100%;\n}}\n"
-                       "// psd2ui:background end\n", encoding="utf-8")
-        log(f"event background {Path(shared_bg).name} -> {blk} (for src/styles/base/_base.scss)")
+        cover_bg = mp.get("background", "cover") == "cover"
+        if shared_bg.get("css"):  # a flat colour / gradient: CSS on the page, no image
+            decls = D.backdrop_css(shared_bg["css"]) or {}
+            body = "".join(f"  {k}: {v};\n" for k, v in decls.items() if k.startswith("background"))
+            main = "".join(f"  {k}: {v};\n" for k, v in decls.items())
+            what = f"CSS background ({shared_bg['css'].get('background', '')[:60]})"
+        else:
+            url = f"/images/{Path(shared_bg['file']).name}"
+            # stage: exact (content is aligned to it); body: the same image covering the bands a non-16:9 screen
+            # leaves around the stage. mapping "background": "fit" keeps it inside 1920x1080 (special backgrounds).
+            body = f"  background: url({url}) center / cover no-repeat;\n"
+            main = f"  background-image: url({url});\n  background-size: 100% 100%;\n"
+            what = Path(shared_bg["file"]).name
+        blk.write_text("// psd2ui:background begin — generated, re-run `psd2ui install` to update\n"
+                       + (f"body {{\n{body}}}\n" if cover_bg and body else "")
+                       + f"#main-body {{\n{main}}}\n// psd2ui:background end\n", encoding="utf-8")
+        log(f"event background {what} -> {blk} (for src/styles/base/_base.scss)")
     return written
 
 
-def event_background(out: Path, mp: dict) -> str | None:
-    """Background file of the main screen (role screen, else the first page unit): the site background."""
+def event_background(out: Path, mp: dict) -> dict | None:
+    """Background node of the main screen (role screen, else the first page unit): the site background, an image
+    (`file`) or CSS (`css`)."""
     pages = [u for u in units_in(out, None) if not popup.info(u, mp)]
     roles = {u: mp.get("units", {}).get(u, {}).get("role") for u in pages}
     for u in sorted(pages, key=lambda u: roles[u] != "screen"):
         tree = json.loads((out / u / "manifest.json").read_text(encoding="utf-8"))["tree"]
         bg = next((n for n in tree if n["type"] == "background" and not n.get("error")), None)
         if bg:
-            return bg["file"]
+            return bg
     return None
+
+
+def same_background(out: Path, a: dict, b: dict) -> bool:
+    """Two background nodes draw the same: equal CSS, or equal pixels."""
+    if a.get("css") or b.get("css"):
+        return a.get("css") == b.get("css")
+    return same_image(out / a["file"], out / b["file"])
 
 
 def same_image(a: Path, b: Path) -> bool:

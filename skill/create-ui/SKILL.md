@@ -289,6 +289,11 @@ differences, open questions, anything guessed.
 - **Images**: content → `<img>` with `object-fit: contain`; decoration → CSS `background-image`.
 - **Scrollable sections scroll**: definite size + `overflow: auto` (or `haveScroll` in popups); unsure which sections
   scroll → ask the user, never guess.
+- **CSS before images**: whatever CSS can draw exactly — solid-colour or gradient backgrounds, borders, rounded
+  panels, dividers / bars, simple shadows / glows — is CSS (`background`, `linear-gradient`, `border`,
+  `border-radius`, `box-shadow`), never a cut image. `assets` turns such layers into CSS boxes; a worker never
+  replaces a CSS box with an image, and when a cut image is only a flat colour / gradient / border it rewrites it in
+  CSS (colours and stops from `manifest.json` / the PSD, never guessed from a screenshot) and reports it.
 - **One component per file**, under `src/components/feature/<Feature>/`.
 - **Images come from the pipeline** (`public/images/`, installed by `build`), never exported by hand.
 
@@ -320,3 +325,4 @@ differences, open questions, anything guessed.
 | Every element `position: absolute` with left/top | Flow layout: flex + padding / margin / gap; absolute only for overlaps |
 | Reward / avatar / flag as a CSS background, or a panel frame as `<img>` | Content → `<img>` + `object-fit: contain`; decoration → background |
 | A history / rules / long list that does not scroll (cropped or overflowing) | `scroll` in mapping.json → fixed size + `overflow: auto`; ask when unsure |
+| A flat-colour / gradient panel, bar or border shipped as a PNG | CSS (`background` / `linear-gradient` / `border` / `border-radius` / `box-shadow`) |

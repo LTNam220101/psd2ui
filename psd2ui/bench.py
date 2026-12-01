@@ -2,8 +2,9 @@
 
 For every PSD: extract + assets with timings, then a *reconstruction check* of the cut: the exported
 images are pasted back at their manifest boxes in z order and compared with the Photoshop reference.
-Text, CSS boxes and SVGs are masked (they are rebuilt in HTML), so the number measures how faithful the
-cut itself is: missing/misplaced/wrongly-blended assets show up as mismatch.
+Text and SVGs are masked (they are rebuilt in HTML), so the number measures how faithful the cut itself is:
+missing/misplaced/wrongly-blended assets show up as mismatch. CSS boxes / CSS backgrounds paste the render they were
+checked against at cut time (`ref`, Chromium drew the CSS like it); an unchecked box is masked.
 
   psd2ui bench A.psd B.psd … [--out bench/out] [--save-baseline bench/baseline.json]
   psd2ui bench … --baseline bench/baseline.json     # exits 1 on regression
@@ -43,22 +44,22 @@ def reconstruct(manifest: dict, out: Path) -> dict:
     nodes = list(_walk(manifest["tree"]))
     mask = np.zeros((h, w), bool)
     for n in nodes:
-        if n["type"] in ("text", "box", "svg") and n.get("box"):
-            x, y, bw, bh = n["box"]
+        if (n["type"] in ("text", "svg") or (n["type"] == "box" and not n.get("ref"))) and n.get("box"):
+            x, y, bw, bh = (int(round(v)) for v in n["box"])
             pad = 12
             if n["type"] == "text":
                 pad = int(12 + float(n["css"]["font-size"].rstrip("px")) * 0.2)
             mask[max(0, y - pad):min(h, y + bh + pad), max(0, x - pad):min(w, x + bw + pad)] = True
     missing = 0
-    for n in sorted((n for n in nodes if n["type"] in ("image", "background")), key=lambda n: n["z"]):
-        if n.get("error") or not n.get("box"):
+    for n in sorted((n for n in nodes if n["type"] in ("image", "background", "box")), key=lambda n: n["z"]):
+        if n.get("error") or not n.get("box") or (n["type"] == "box" and not n.get("ref")):
             continue
-        f = out / n["file"]
+        f = out / (n["ref"] if n.get("ref") else n["file"])
         if not f.exists():
             missing += 1
             continue
         im = Image.open(f).convert("RGBA")
-        x, y = n["box"][0], n["box"][1]
+        x, y = (n["ref_box"] if n.get("ref") else n["box"])[:2]
         canvas.alpha_composite(im, (max(0, x), max(0, y)), (max(0, -x), max(0, -y)))
     diff = np.abs(np.asarray(canvas.convert("RGB"), np.int16) - np.asarray(ref, np.int16)).max(axis=2) > THRESHOLD
     keep = ~mask

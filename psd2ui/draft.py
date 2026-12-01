@@ -7,7 +7,9 @@ page that already passes the checks instead of copying hundreds of numbers by ha
   flex column when they separate along y, else a flex row along x, else rows of rows (wrapper divs); gaps become
   `gap` when equal, else margins; cross-axis offsets become margins or `align-items` / `align-self` when centred;
   the container's `padding` is the inset of its flow content. Every box keeps its PSD size, so positions are exact.
-- a decor image that is exactly its group's box and the bottom-most child becomes the group's background
+- a decor image or a CSS box (flat / gradient panel) that is exactly its group's box and the bottom-most child becomes
+  the group's background (a CSS box's border as an inset shadow); a CSS stage background (flat colour / gradient)
+  goes on `.stage`
 - images: content (`<img>`, `object-fit: contain`: data fields, list items, split cuts, item-like names) or decor
   (CSS background: frames, panels, ornaments, large artwork, button art under a label); mapping `images` overrides
 - scroll: mapping `scroll` containers get their PSD-visible size and `overflow-*: auto` with their content in flow;
@@ -175,6 +177,25 @@ def xy_cut(boxes, idxs: list[int] | None = None):
 def union(boxes) -> list[float]:
     x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
     return [x0, y0, max(b[0] + b[2] for b in boxes) - x0, max(b[1] + b[3] for b in boxes) - y0]
+
+
+def backdrop_css(css: dict) -> dict | None:
+    """The declarations of a CSS box (manifest `box` node, CSS background) drawn by the element that holds the content
+    instead (a group's panel, the stage, a popup frame): a border becomes an inset spread shadow on top of the other
+    shadows, so it takes no layout room (the container's padding and absolute children stay where they are). None
+    when it cannot be: `opacity` would fade the content too, and a see-through border over a background clipped to
+    the padding box would show the background through it."""
+    if "opacity" in css:
+        return None
+    out = {k: v for k, v in css.items() if k not in ("border", "background-clip")}
+    if "border" in css:
+        width, _, color = css["border"].split(" ", 2)
+        if css.get("background-clip") == "padding-box" and color.startswith("rgba"):
+            return None
+        out["box-shadow"] = f"inset 0 0 0 {width} {color}" + (f", {css['box-shadow']}" if css.get("box-shadow") else "")
+    elif css.get("background-clip"):
+        out["background-clip"] = css["background-clip"]
+    return out
 
 
 def stack(direction: str, box, kids: list, pad: bool = True) -> tuple[dict, list[dict]]:
@@ -515,10 +536,15 @@ class Draft:
         if backdrop and len(items) > 1:  # the panel a group's content sits on becomes the group's background
             low = min(items, key=lambda it: it["zmin"])
             n = low["n"]
-            if (n["type"] in ("image", "svg") and not n.get("error") and n.get("id") not in self.anims
-                    and self.image_kind(n)[0] == "decor" and all(abs(p - q) <= TOL for p, q in zip(low["box"], box))):
+            fits = all(abs(p - q) <= TOL for p, q in zip(low["box"], box)) and n.get("id") not in self.anims
+            if (fits and n["type"] in ("image", "svg") and not n.get("error")
+                    and self.image_kind(n)[0] == "decor"):
                 decls.update({"background": f"url('{n['file']}') no-repeat", "background-size": "100% 100%"})
                 self.kinds["decor"].append((n.get("id"), "panel under its group's content: group background"))
+                items.remove(low)
+            elif fits and n["type"] == "box" and backdrop_css(n["css"]) is not None:
+                decls.update(backdrop_css(n["css"]))
+                self.notes.append(f"CSS box {n.get('id')} (panel under its group's content): group background")
                 items.remove(low)
         flow, over = partition(items)
         tree = xy_cut([it["box"] for it in items], flow) if flow else None
@@ -732,7 +758,9 @@ def build(manifest: dict, font_table: dict, mp: dict, unit: str) -> tuple[str, s
     w, h = manifest["size"]
     stage = {"position": "relative", "width": _px(w), "height": _px(h), "overflow": "hidden"}
     bg = next((n for n in manifest["tree"] if n["type"] == "background" and not n.get("error")), None)
-    if bg:
+    if bg and bg.get("css"):  # a flat colour / gradient drawn by the stage itself
+        stage.update(backdrop_css(bg["css"]) or {})
+    elif bg:
         stage.update({"background": f"url('{bg['file']}') no-repeat", "background-size": "100% 100%"})
     slot = d.slot()
     body, decls, attrs = d.emit_children(manifest["tree"], [0, 0, w, h], 1, "stage", backdrop=False)

@@ -19,6 +19,8 @@ You are a front-end worker inside the create-ui (psd2ui) workflow of a React + V
 - Sections in mapping.json `scroll` must really scroll (definite size + `overflow-y/x: auto`, or `haveScroll` in
   popups; checked in the browser: `scrollHeight > clientHeight`). Unsure whether a section scrolls → ask the parent
   in your report, never guess.
+- What CSS can draw (flat colour / gradient backgrounds, borders, rounded panels, dividers, simple shadows) is CSS,
+  never an image; keep the CSS boxes the pipeline generated, never swap them for images.
 - Work in small edits to existing files; never rewrite a whole file to change a few rules.
 - Finish only when the check named in your assignment is clean (layout `--check` says Clean, or `psd2ui verify`
   lists no text/image/viewport issue that is not explained). Report: files changed, the final check numbers, and

@@ -120,7 +120,8 @@ Popups never become pages; they use the project's own building blocks, restyled 
 usually rules / history, `haveScroll`) and `normal` (`.ReactModal__Content`) — and one alert frame (`.swal2-popup`)
 drawn like the normal modal. `layout` / `build` extract, per class, from the most representative popup (frame size
 shared by the most popups, then close + button + title, then the least content): the frame panel image (a full-stage
-dim layer is the overlay, left out), the title (topmost text in the top band: band position + text style), the close
+dim layer is the overlay, left out; a panel drawn with CSS — cut rule 6 — themes the frame with its CSS: background,
+radius, shadows, its border as an inset shadow, no image; a CSS button shape likewise), the title (topmost text in the top band: band position + text style), the close
 button, the action button (its label baked in the art, or the HTML text drawn over it → `confirmText`) and the
 content area (union of the content of the class's popups, inside the frame).
 
@@ -170,7 +171,29 @@ Quà dự đoán 0.12 %, Nhập mã 0.47 %, the three alerts 0.22–0.43 %, ever
    HTML: the manifest gives the PSD `transform` (CSS `matrix()`, unrotated ink box, pivot); the draft lays it out
    unrotated and turns it around the ink centre; the text check measures it in its own frame and reports a missing or
    wrong transform or pivot. Smaller transforms stay plain text. spec.md shows `warp=…` / `rotate=… skew=…`.
-6. Lone rectangle / rounded-rectangle shape → CSS box; lone plain vector shape → SVG.
+6. What CSS can draw is CSS, not an image (`box` nodes, `css_from` `shape` | `fill` | `pixels`):
+   - **shape**: a Rectangle / RoundedRectangle / Ellipse shape (or a plain rectangular path) read from its data:
+     solid or gradient fill (linear / radial with the PSD angle, colour + opacity stops, midpoints, scale, reverse,
+     offset), fill opacity, vector stroke inside / center / outside (`border`; the box grows by half / all the
+     width), layer opacity, Stroke → `border`, Color / Gradient Overlay → background layers, Drop Shadow / Outer
+     Glow → `box-shadow`, Inner Shadow / Inner Glow (edge) → `inset box-shadow`. Normal blending only (a multiply
+     shadow in black, a screen glow in white draw the same); contours, noise, bevel, satin, patterns → image.
+   - **fill**: a Solid Color / Gradient fill layer without mask → the stage background (`background` node with
+     `css` instead of `file`) when it is the unit's background alone.
+   - **pixels**: any image whose render is a flat colour or a linear gradient (fitted along x, y or the layer's own
+     gradient angle; stops where the profile bends by > 1 level) inside a rectangle / rounded rectangle (radius
+     fitted per corner) / ellipse, optionally with a flat border ring or only a ring (designer-rasterized panels,
+     bars, 1–2 px dividers, outlines). Textures, glyphs, soft art and holes leave at once.
+   - a cluster whose bottom layer is such a shape (a panel under an icon) → the panel as a CSS box + one image of
+     the rest, when the panel's render under the rest's render composes like the whole cluster (one more render).
+   Every candidate is drawn by Chromium (`box-sizing: border-box`, like the draft) and compared with the layer's
+   Photoshop render: mean channel difference ≤ 2 levels inside the shape (over black and over white, so alpha
+   counts), no 3×3 block off by > 24, no 1 px line of 16 px off (a missed border, a bar drawn elsewhere; an edge
+   Photoshop anti-aliased at a fractional position is not), same alpha centroid (≤ 0.35 px) and mass. Otherwise
+   the layer stays an image (a plain vector shape: SVG). The render the box was checked against stays as
+   `<unit>/css/<id>.png` (`ref`, `ref_box`; `bench` pastes it, the app never uses it). Layers named `img_ item_
+   icon_ logo_ art_`, `split` layers and baked / warped text are never CSS. `assets` logs `N layer(s) drawn with
+   CSS (shape a, fill b, pixels c), M image(s) saved`; `PSD2UI_CSS_DEBUG=1` logs every rejected candidate.
 7. Clipping masks go with their base; adjustment layers above an asset are kept so colours match.
 8. `mapping.json` `split` layers → their own image, even inside a text-less group (dynamic items in artwork). A
    clipped layer cannot be cut alone: `{"id": …, "hide_from_base": true}` leaves it out of its base's image instead
@@ -240,8 +263,10 @@ already matches the PSD instead of copying numbers by hand (`--no-draft` to skip
   a flex column when they separate along y, else a flex row, else rows of rows (wrapper divs); equal gaps → `gap`,
   else margins (negative for overlapping glows); cross-axis offsets → margins, or `align-items` / `align-self` when
   centred; the container's `padding` = the insets of its flow content. Every element keeps its PSD size (texts their
-  line-box height), so the flow reproduces the design exactly. A decor image that is exactly its group's box and lies
-  under everything else becomes the group's background; a list among other things gets its own `data-list` wrapper.
+  line-box height), so the flow reproduces the design exactly. A decor image or a CSS box that is exactly its group's
+  box and lies under everything else becomes the group's background (a box's border as an inset spread shadow, so
+  it takes no room); a CSS stage background goes on `.stage` (`#main-body` when shared: `react` / `install`); a
+  list among other things gets its own `data-list` wrapper.
   Overlays under flow content come first in the DOM and the content they cover gets `position: relative`.
 - images: content → `<img src alt>` + `object-fit: contain` (mapped `elements` / `lists`, items of a detected list,
   `split` cuts, small images with an item-like name: badge, icon, avatar, reward, item, gift, rank, coin, gem,

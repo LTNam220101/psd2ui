@@ -188,7 +188,7 @@ def _unit_brief(out: Path, unit: dict, idx: dict[int, dict]) -> str:
                         if lid in idx:
                             rows.extend(_inner_layers(idx[lid], 0, pad + "    ", budget))
             elif t == "box":
-                rows.append(f"{pad}- box {n['id']} {n['box']}")
+                rows.append(f"{pad}- box {n['id']} ({n.get('name', '')[:40]}) {n['box']} (CSS)")
     walk(unit["tree"], 0)
     lines += rows
     return "\n".join(lines)
@@ -379,7 +379,9 @@ def _elements(u: dict, header: dict | None, ctx: str) -> dict:
 
 def _dim(out: Path, n: dict) -> bool:
     """A flat-colour full-stage layer (any opacity): a popup's dim overlay, not a page backdrop. Sparse art on
-    transparency is not flat (its transparent pixels differ from the art)."""
+    transparency is not flat (its transparent pixels differ from the art). A CSS box / background: one flat colour."""
+    if n.get("css") is not None:
+        return "gradient" not in n["css"].get("background", "gradient") and set(n["css"]) <= {"background", "opacity"}
     f = out / n["file"] if n.get("file") else None
     if f is None or not f.is_file():
         return False
@@ -400,7 +402,7 @@ def _state_role(out: Path, u: dict, has_menu: bool, has_list: bool) -> tuple[str
     if not rest:
         return "tab", None, ("full-stage art only: a backdrop variant" if all(n["type"] != "group" for n in full)
                              else "content spans the whole stage: an in-page state")
-    if any(n["type"] in ("image", "background") and not _dim(out, n) for n in full):
+    if any(n["type"] in ("image", "background", "box") and not _dim(out, n) for n in full):
         return "tab", None, "own full-stage backdrop"
     bx, by, bw, bh = max(rest, key=lambda n: n["box"][2] * n["box"][3])["box"]
     mx, my = 0.05 * w, 0.05 * h  # a close button may stick out of the panel's corner

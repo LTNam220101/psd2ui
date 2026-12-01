@@ -31,16 +31,18 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from . import cssbox, render
 from . import psd as P
-from . import render
 from .cache import RenderCache, cached_render
 
 PREFIXES = ("bg_", "btn_", "icon_", "img_", "art_", "item_", "title_", "decor_", "logo_")
+CONTENT_PREFIXES = ("img_", "item_", "icon_", "logo_", "art_")  # pictures the designer wants as files, never CSS
 CSS_TEXT_EFFECTS = {"DropShadow", "Stroke", "OuterGlow", "ColorOverlay", "GradientOverlay"}
 GARBAGE = re.compile(
     r"^(\d|[0-9a-f]{8,})|^(layer|group|shape|rectangle|rect|ellipse|vector_smart_object|vector|path|polygon|"
@@ -178,44 +180,44 @@ class Planner:
         return {"hide": sorted((hide - path_ids - keep) | hidden_clips), "show": sorted(path_ids),
                 "transparent": transparent}
 
-    def box_css(self, layer) -> dict | None:
-        """CSS for a lone rectangle / rounded-rectangle shape, or None."""
-        if layer.kind != "shape":
+    def css_candidate(self, layer, scr: P.Screen) -> dict | None:
+        """A CSS box read from a shape / fill layer's own data (screen px), checked against its render after the
+        cut (cssbox.Verifier)."""
+        if layer.kind == "shape":
+            c, src = cssbox.shape_css(layer, self.g_angle, self.psd.width, self.psd.height), "shape"
+        elif layer.kind in cssbox.FILL_KINDS:
+            c, src = cssbox.fill_css(layer, self.psd.width, self.psd.height), "fill"
+        else:
             return None
-        orig = [type(o).__name__ for o in (getattr(layer, "origination", None) or [])]
-        if not orig or orig[0] not in ("Rectangle", "RoundedRectangle"):
+        if c is None:
             return None
-        fx = P.effects(layer, self.g_angle, is_text=False)
-        if any(e["type"] != "DropShadow" for e in fx):
-            return None
-        from psd_tools.constants import Tag
-        css: dict = {}
-        stroke = getattr(layer, "stroke", None)
-        fill_on = stroke.fill_enabled if stroke is not None else True
-        if fill_on:
-            soco = layer.tagged_blocks.get_data(Tag.SOLID_COLOR_SHEET_SETTING)
-            if soco is None:
-                return None
-            css["background"] = P.rgb_hex(soco.get(b"Clr "))
-        if stroke is not None and stroke.enabled:
-            col = P.rgb_hex(stroke.content.get(b"Clr ")) if hasattr(stroke.content, "get") else None
-            if col is None:
-                return None
-            css["border"] = f"{float(stroke.line_width):g}px solid {col}"
-        radii = getattr(layer.origination[0], "radii", None)
-        if radii:
-            r = [round(P.num(radii.get(k, 0)), 1) for k in (b"topLeft", b"topRight", b"bottomRight", b"bottomLeft")]
-            css["border-radius"] = f"{r[0]:g}px" if len(set(r)) == 1 else " ".join(f"{v:g}px" for v in r)
-        if layer.opacity < 255:
-            css["opacity"] = round(layer.opacity / 255, 2)
-        shadows = []
-        for e in fx:
-            c = e.get("css") or ""
-            if c.startswith("filter: drop-shadow("):
-                shadows.append(c[len("filter: drop-shadow("):-1])
-        if shadows:
-            css["box-shadow"] = ", ".join(shadows)
-        return css
+        x, y, w, h = c["box"]
+        return {"box": [x - scr.x, y - scr.y, w, h], "css": c["css"], "from": src}
+
+    def css_allowed(self, cl: dict) -> bool:
+        """Clusters that may become CSS: no text baked in, no warped text, no mapping split (a data image the app
+        replaces), no content prefix (img_, item_, icon_, logo_, art_: a picture the designer wants as a file)."""
+        for it in cl["items"]:
+            if it["kind"] in ("bake", "warp") or it.get("keep_text"):
+                return False
+            if it["layers"][0].layer_id in self.split:
+                return False
+            if it.get("forced_name") and it["layers"][0].name.lower().startswith(CONTENT_PREFIXES):
+                return False
+        return True
+
+    def gradient_hints(self, layers: list) -> list[float]:
+        """CSS angles of the layers' own linear gradients (one more direction the pixel fit tries)."""
+        out = []
+        for layer in layers:
+            for l in ([layer, *layer.descendants()] if layer.is_group() else [layer]):
+                try:
+                    a = cssbox.gradient_angle(l)
+                except Exception:
+                    a = None
+                if a is not None and a not in out:
+                    out.append(a)
+        return out[:4]
 
     def text_node(self, layer, scr: P.Screen, overlay: str | None) -> dict:
         info = P.text_info(layer, self.g_angle, overlay)
@@ -388,7 +390,7 @@ class Planner:
 
         for pos, it in enumerate(items):
             if pos in cluster_at:
-                nodes.append(self.image_node(cluster_at[pos], scr, forced, unit, parent_name, parent_text))
+                nodes.extend(self.cluster_nodes(cluster_at[pos], scr, forced, unit, parent_name, parent_text))
             elif id(it) in clustered:
                 continue
             elif it["kind"] == "text":
@@ -404,7 +406,32 @@ class Planner:
                               "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0], "children": kids})
         return nodes
 
-    def image_node(self, cl: dict, scr, forced, unit, parent_name, group_text) -> dict:
+    def cluster_nodes(self, cl: dict, scr, forced, unit, parent_name, group_text) -> list[dict]:
+        """Nodes of one cluster: one image, or — when its bottom layer is a shape / fill CSS can draw (a panel under
+        an icon) — a CSS box for that layer plus one image of the rest. The split stands only when Chromium draws
+        the box like Photoshop and the box under the rest image composes like the whole cluster (run: one more
+        render of the whole); otherwise the whole cluster is one image as before."""
+        items = cl["items"]
+        if len(items) >= 2 and items[0]["kind"] == "vis" and self.css_allowed(cl):
+            base_layer = items[0]["layers"][0]
+            rest_layers = [i["layers"][0] for i in items[1:]]
+            if (self.css_candidate(base_layer, scr) is not None
+                    and all(str(getattr(l.blend_mode, "name", l.blend_mode)).upper() in P.NORMAL_BLENDS
+                            for l in rest_layers)):
+                base = self.image_node({**cl, "items": items[:1]}, scr, forced, unit, parent_name, group_text)
+                rest = self.image_node({**cl, "items": items[1:]}, scr, forced, unit, parent_name, group_text,
+                                       no_svg=True)
+                rest.pop("_css", None)
+                whole = f"__whole__{rest['id']}"
+                job = self.render_job([base_layer, *rest_layers], forced, hide_text=True)
+                unit["jobs"].append({"node": whole, "file": f"assets/{whole}.{self.fmt}", "trim": True, **job})
+                rest["_peel"] = {"base": base, "whole": whole, "layers": [base_layer.layer_id, *rest["psd"]],
+                                 "name": ", ".join(l.name for l in [base_layer, *rest_layers])}
+                base["_css"]["peel"] = True
+                return [base, rest]
+        return [self.image_node(cl, scr, forced, unit, parent_name, group_text)]
+
+    def image_node(self, cl: dict, scr, forced, unit, parent_name, group_text, no_svg: bool = False) -> dict:
         layers = [i["layers"][0] for i in cl["items"]]
         bake = any(i["kind"] == "bake" for i in cl["items"]) or any(i.get("keep_text") for i in cl["items"])
         if cl["items"][0].get("forced_name"):
@@ -414,19 +441,21 @@ class Planner:
         else:
             base = group_text or parent_name or "art"
         node = {"z": self.next_z(), "psd": [l.layer_id for l in layers], "name": ", ".join(l.name for l in layers)}
+        allowed = self.css_allowed(cl)
+        cands = []
+        if allowed and len(layers) == 1:
+            c = self.css_candidate(layers[0], scr)
+            if c is not None:
+                cands.append(c)
+        svg = None
         if len(layers) == 1 and not bake:
-            css = self.box_css(layers[0])
-            if css is not None:
-                x0, y0, x1, y1 = self.bbox_of(layers[0])
-                return {"type": "box", "id": f"b{layers[0].layer_id}", **node,
-                        "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0], "css": css}
             svg = render.shape_svg(layers[0], self.psd.width, self.psd.height)
-            if svg is not None:
+            x0, y0, x1, y1 = self.bbox_of(layers[0])
+            svg_box = [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0]
+            if svg is not None and not cands and not no_svg:
                 name = self.asset_name(base)
-                x0, y0, x1, y1 = self.bbox_of(layers[0])
                 unit["svgs"].append((f"{name}.svg", svg))
-                return {"type": "svg", "id": name, **node, "file": f"assets/{name}.svg",
-                        "box": [x0 - scr.x, y0 - scr.y, x1 - x0, y1 - y0]}
+                return {"type": "svg", "id": name, **node, "file": f"assets/{name}.svg", "box": svg_box}
         name = self.asset_name(base)
         job = self.render_job(layers, forced, hide_text=not bake)
         unit["jobs"].append({"node": name, "file": f"assets/{name}.{self.fmt}", "trim": True, **job})
@@ -435,6 +464,9 @@ class Planner:
         if cl["items"][0]["kind"] == "warp":  # what the warped text says, for the agent (alt text, fields)
             out["content"] = cl["items"][0]["content"]
             out["warp"] = cl["items"][0]["warp"]
+        if allowed:  # decided after the render (run): CSS when Chromium draws it like Photoshop did
+            out["_css"] = {"cands": cands, "hints": self.gradient_hints(layers), "box_id": f"b{layers[0].layer_id}",
+                           "svg": (f"{name}.svg", svg, svg_box) if svg is not None else None}
         return out
 
     def plan_unit(self, slug: str, kind: str, scr: P.Screen, children: list, forced: set[int],
@@ -448,8 +480,17 @@ class Planner:
             name = self.asset_name("bg" if kind == "screen" else f"{slug}_bg")
             job = self.render_job(unit["background"], forced, hide_text=True, transparent=False)
             unit["jobs"].insert(0, {"node": name, "file": f"assets/{name}.{bg_ext}", "trim": False, **job})
-            tree.insert(0, {"type": "background", "id": name, "z": 0, "psd": [l.layer_id for l in unit["background"]],
-                            "file": f"assets/{name}.{bg_ext}", "box": [0, 0, scr.w, scr.h]})
+            bg = {"type": "background", "id": name, "z": 0, "psd": [l.layer_id for l in unit["background"]],
+                  "file": f"assets/{name}.{bg_ext}", "box": [0, 0, scr.w, scr.h]}
+            # a single fill / flat colour / gradient background: CSS on the stage when it checks out
+            cands = []
+            if len(unit["background"]) == 1:
+                c = self.css_candidate(unit["background"][0], scr)
+                if c is not None and c["box"] == [0, 0, scr.w, scr.h]:
+                    cands.append(c)
+            bg["_css"] = {"cands": cands, "hints": self.gradient_hints(unit["background"]), "box_id": name,
+                          "svg": None, "full": True}
+            tree.insert(0, bg)
         unit["tree"] = tree
         return unit
 
@@ -627,6 +668,19 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
                 f.unlink()
     by_node = {}
     same = Duplicates()
+    nodes = {n["id"]: n for u in units for n in walk_nodes(u["tree"]) if n.get("id")}
+
+    def save(j, im, x, y):
+        warns = render.save_image(im, out / j["file"])
+        if renderer == "psd-tools":
+            warns.append("rendered by psd-tools (approximate: some effects/adjustments are not reproduced)")
+        by_node[j["node"]] = {"box": [x, y, im.width, im.height], "warnings": warns}
+        same.add(j["file"], im)
+
+    for u in units:  # re-cut: references of the previous plan's CSS boxes
+        shutil.rmtree(out / u["unit"] / "css", ignore_errors=True)
+    pending = []  # renders that may be drawn with CSS: decided once every render is in (one browser session)
+    held: dict[str, tuple] = {}
     stream = cached_render(lambda js: render.render(renderer, psd_path, psd, js, log), rc, jobs)
     for idx, im in stream:
         u, j = all_jobs[idx]
@@ -657,12 +711,23 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
             dest.parent.mkdir(parents=True, exist_ok=True)
             flat.convert("RGB").save(dest)
             continue
-        warns = render.save_image(im, out / j["file"])
-        if renderer == "psd-tools":
-            warns.append("rendered by psd-tools (approximate: some effects/adjustments are not reproduced)")
-        by_node[j["node"]] = {"box": [x, y, im.width, im.height], "warnings": warns}
-        same.add(j["file"], im)
+        node = nodes.get(j["node"]) or {}
+        if j["node"].startswith("__whole__") or "_peel" in node:  # a split cluster: decided after the CSS boxes
+            held[j["node"]] = (j, im.convert("RGBA"), x, y)
+            continue
+        pend = node.get("_css")
+        if pend is not None:
+            im = im.convert("RGBA")
+            fit = cssbox.fit_pixels(np.asarray(im), pend["hints"])
+            if pend["cands"] or fit is not None:
+                pending.append((u, j, im, x, y, fit))
+                continue
+        save(j, im, x, y)
 
+    drawn = decide_css(pending, nodes, pl, out, save, log)
+    n_split = resolve_splits(units, nodes, held, out, save, drawn)
+    if n_split:
+        log(f"assets: {n_split} panel(s) under other art drawn with CSS, the art above cut alone")
     remap = same.merge(out, log)
 
     for u in units:
@@ -679,7 +744,7 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         for n in walk_nodes(u["tree"]):
             if n.get("file") in remap:
                 n["file"] = remap[n["file"]]
-            if n["type"] in ("image", "background"):
+            if n["type"] in ("image", "background") and not n.get("css"):
                 r = by_node.get(n["id"], {"error": "not rendered"})
                 if "error" in r:
                     n["error"] = r["error"]
@@ -687,6 +752,7 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
                     n["box"] = r["box"]
                     if r["warnings"]:
                         n["warnings"] = r["warnings"]
+            n.pop("_css", None)
         u["jobs_count"] = len(u.pop("jobs"))
         udir = out / u["unit"]
         udir.mkdir(parents=True, exist_ok=True)
@@ -695,4 +761,132 @@ def run(psd_path: Path, psd, spec: dict, out: Path, renderer: str, fmt: str = "p
         for n in walk_nodes(u["tree"]):
             counts[n["type"]] = counts.get(n["type"], 0) + 1
         log(f"[{u['unit']}] " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) + f" -> {udir / 'manifest.json'}")
+    n_img = sum(1 for f in cut if not f.endswith(".svg"))
+    log(f"assets: {sum(drawn.values())} layer(s) drawn with CSS (shape {drawn['shape']}, fill {drawn['fill']}, "
+        f"pixels {drawn['pixels']}), {n_img} image(s) saved")
     return units
+
+
+def resolve_splits(units: list[dict], nodes: dict, held: dict, out: Path, save, drawn: dict) -> int:
+    """Clusters planned as a CSS box (their bottom shape) + an image of the rest (Planner.cluster_nodes): the split
+    stands when the box checked out and the box's render under the rest's render composes like the render of the
+    whole cluster; otherwise the whole render is the rest node's image (its layers and name) and the box goes."""
+    kept = 0
+    drop: set[int] = set()
+    for n in list(nodes.values()):
+        peel = n.pop("_peel", None)
+        if peel is None:
+            continue
+        base = peel["base"]
+        b_render = base.pop("_render", None)
+        rest, whole = held.get(n["id"]), held.get(peel["whole"])
+        if base["type"] == "box" and rest is not None and (whole is None or _composes(b_render, rest, whole)):
+            save(*rest)
+            kept += 1
+            continue
+        if whole is None:  # the whole cluster did not render: keep what rendered
+            if rest is not None:
+                save(*rest)
+            if base["type"] != "box" and b_render is not None:
+                save(*b_render)
+            continue
+        if base["type"] == "box":
+            drawn[base["css_from"]] -= 1
+            (out / base["ref"]).unlink(missing_ok=True)
+        drop.add(id(base))
+        _, im, x, y = whole
+        j = rest[0] if rest is not None else {"node": n["id"], "file": n["file"]}
+        save({"node": n["id"], "file": j["file"]}, im, x, y)
+        n["psd"], n["name"] = peel["layers"], peel["name"]
+
+    def prune(ns):
+        out_ = [c for c in ns if id(c) not in drop]
+        for c in out_:
+            if "children" in c:
+                c["children"] = prune(c["children"])
+        return out_
+    if drop:
+        for u in units:
+            u["tree"] = prune(u["tree"])
+    return kept
+
+
+def _composes(base, rest, whole) -> bool:
+    """The base render under the rest render equals the whole render (normal blending all the way)."""
+    parts = [base, rest, whole]
+    if any(p is None for p in parts):
+        return False
+    x0 = min(p[2] for p in parts)
+    y0 = min(p[3] for p in parts)
+    x1 = max(p[2] + p[1].width for p in parts)
+    y1 = max(p[3] + p[1].height for p in parts)
+    a = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+    for _, im, x, y in (base, rest):
+        a.alpha_composite(im, (x - x0, y - y0))
+    b = Image.new("RGBA", a.size, (0, 0, 0, 0))
+    b.alpha_composite(whole[1], (whole[2] - x0, whole[3] - y0))
+    ca, cb = cssbox._composites(np.asarray(a)), cssbox._composites(np.asarray(b))
+    d = np.abs(ca.astype(np.int32) - cb).max(axis=2)
+    return float(d.mean()) <= 1.0 and float(np.percentile(d, 99.9)) <= 8
+
+
+def decide_css(pending: list, nodes: dict, pl: Planner, out: Path, save, log) -> dict[str, int]:
+    """Each pending render becomes a CSS box (or the CSS stage background) when Chromium draws one of its
+    candidates (shape / fill data first, then the pixel fit) like Photoshop rendered it; else its image is saved
+    (or its SVG, for a plain vector shape). A CSS box keeps the render as reference (<unit>/css/<id>.png, `ref`,
+    `ref_box`). -> {"shape": n, "fill": n, "pixels": n}"""
+    drawn = {"shape": 0, "fill": 0, "pixels": 0}
+    with cssbox.Verifier() as ver:
+        for u, j, im, x, y, fit in pending:
+            node = nodes[j["node"]]
+            pend = node["_css"]
+            scr = pl.screens[u["screen"]]
+            arr = np.asarray(im)
+            tries = [(c["box"], c["css"], c["from"]) for c in pend["cands"]]
+            if fit is not None:
+                fx, fy, fw, fh = fit["box"]
+                tries.append(([fx + x, fy + y, fw, fh], fit["css"], "pixels"))
+            won = None
+            for box, css, src in tries:
+                if pend.get("full") and box != [0, 0, scr.w, scr.h]:
+                    continue  # the stage background covers the stage
+                r = ver.check(arr, (x, y), box, css, (scr.w, scr.h))
+                if r is None:
+                    break
+                if r["ok"]:
+                    won = (box, css, src, r)
+                    break
+                if os.environ.get("PSD2UI_CSS_DEBUG"):
+                    log(f"css: {node.get('name', node['id'])!r} {node['id']} {src} rejected {r} {box} {css}")
+            if won is None:
+                if pend.get("peel"):  # its cluster is decided as a whole (resolve_splits)
+                    node["_render"] = (j, im, x, y)
+                    continue
+                if pend.get("svg"):
+                    fname, svg, sbox = pend["svg"]
+                    u["svgs"].append((fname, svg))
+                    keep = {k: node[k] for k in ("z", "psd", "name") if k in node}
+                    node.clear()
+                    node.update({"type": "svg", "id": fname[:-4], **keep, "file": f"assets/{fname}", "box": sbox})
+                else:
+                    save(j, im, x, y)
+                continue
+            box, css, src, r = won
+            drawn[src] += 1
+            bid = pend["box_id"]
+            cdir = out / u["unit"] / "css"
+            cdir.mkdir(parents=True, exist_ok=True)
+            im.save(cdir / f"{bid}.png")
+            ref = {"ref": f"{u['unit']}/css/{bid}.png", "ref_box": [x, y, im.width, im.height], "css_diff": r["mean"]}
+            if node["type"] == "background":
+                node.pop("file", None)
+                node.update({"css": css, "css_from": src, **ref})
+                continue
+            keep = {k: node[k] for k in ("z", "psd", "name") if k in node}
+            node.clear()
+            node.update({"type": "box", "id": bid, **keep, "box": box, "css": css, "css_from": src, **ref})
+            if pend.get("peel"):
+                node["_render"] = (j, im, x, y)
+    if ver.error:
+        log(f"assets: no Chromium to check CSS boxes ({ver.error}): every candidate stays an image")
+    return drawn
