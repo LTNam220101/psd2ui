@@ -448,3 +448,13 @@ streak/cake reward data in the API, rewind image upload needs a capture library)
   are the precise signals. Repeated texts/icons are paired one-to-one with the nearest copy of the same size.
 - In agent mode `FIX.md` lists only counts and problems and points at the round file to copy and edit in place
   (≈1 KB instead of the whole layout pasted back, ≈20 KB on FIX 1308); a round with no problem is marked Clean.
+
+## Figma (skill `create-ui-figma`, no CLI)
+
+Native Figma designs go through the Figma MCP, not through `psd2ui`: `skill/create-ui-figma/SKILL.md` (tokens →
+SCSS variables, components with variants → React components, `get_design_context` per frame → flow SCSS, full-res
+`get_screenshot` as reference, `psd2ui verify --ref <png> --url <page url>` for the pixel check, read-only `use_figma`
+for what the other tools omit: instance rotation). Measured on the `DF_Xmas-2026` desktop main page (native file): one
+`ui-worker`, ~10 min, 0.81 % pixel mismatch (anti-aliasing only), 16 `absolute` rules (all real overlaps) vs 24 flex.
+A Figma file that is a PSD import (root frames named `*.psd`) is worse than the PSD itself (logo lost, font swapped,
+texts ~15 px off, everything absolute): use the PSD.
