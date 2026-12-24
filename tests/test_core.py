@@ -1307,3 +1307,37 @@ def test_merged_file_names_are_rewritten_as_whole_names_only(tmp_path):
     assert plan.rewrite_file_refs([f], {"wc_bg_6.png": "wc_bg_4.png"}) == 1
     t = f.read_text()
     assert t.count("wc_bg_4.png") == 3 and "xwc_bg_6.png" in t   # a longer name containing it is left alone
+
+
+def test_prune_deletes_only_unused_installed_images_and_a_recut_keeps_them_out(tmp_path):
+    from psd2ui import cli, prune
+    out, proj = tmp_path / "design", tmp_path / "app"
+    (out / "assets").mkdir(parents=True)
+    img = proj / "public" / "images"
+    img.mkdir(parents=True)
+    (proj / "src").mkdir()
+    (proj / "package.json").write_text('{"scripts": {}}')
+    for n in ("a.png", "b.png", "item_1.png", "item_2.png", "c.png", "state__on.png", "gone.png"):
+        (out / "assets" / n).write_bytes(n.encode())
+    (img / "own.png").write_bytes(b"project's own, unreferenced")
+    cli.install_assets(out, img, proj, force=False)
+    (proj / "src" / "a.tsx").write_text(
+        "const x = `/images/item_${id}.png`; const y = '/images/a.png'; import b from './Base.module.scss'; "
+        "<i className={b.state} />")
+    (proj / "src" / "s.scss").write_text(".c { background: url(/images/ca.png); } .q { background: url(/images/xc.png.bak) }")
+    unused, _ = prune.find_unused(proj, prune.candidates(proj, out, None))
+    # dynamic item_${id} keeps item_*, `.state` keeps state__on, b / c / gone are unused, own.png is not a candidate
+    assert unused == ["b.png", "c.png", "gone.png"]
+    (proj / "src" / "Base.module.scss").write_text(".gone { background: url(/images/gone.png); }")  # never counts as use
+    assert "gone.png" in prune.find_unused(proj, ["gone.png"])[0]
+
+    class A:  # cmd_prune --apply
+        project, out_, prefix, apply = str(proj), str(out), None, True
+    a = A()
+    a.out = a.out_
+    cli.cmd_prune(a)
+    assert not (img / "b.png").exists() and (img / "a.png").exists() and (img / "own.png").exists()
+    cli.install_assets(out, img, proj, force=False)        # a re-cut does not bring the pruned files back
+    assert not (img / "b.png").exists() and not (img / "gone.png").exists()
+    cli.install_assets(out, img, proj, force=True)         # --force does
+    assert (img / "b.png").exists()

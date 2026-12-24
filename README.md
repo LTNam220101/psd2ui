@@ -316,6 +316,17 @@ On the birthday event (24 units): every popup with a resolvable trigger opens wi
 danh sách quà — via "on /spin" + its asset name, nhiệm vụ, download via `open`), and Thể lệ goes from 3/4 viewports
 with false "background does not cover" problems to 0/4. `--unit all` without viewports: 94 s.
 
+## Prune unused assets
+
+`psd2ui prune --project . --out design/<event> [--prefix P] [--apply]` — once the UI is built (and again after the
+API is wired) it lists, or with `--apply` deletes, the installed images nothing uses. Candidates: the install ledger
+and/or `public/images/<prefix>*` (Figma assets); never the project's own images. Used = file name in `src/`,
+`index.html` or `public/**/*.css|html`; a dynamic path (`/images/item_${id}.png`, `'/images/x_' + i`) that can produce
+it; or a `Base.module.scss` class read through that import (`Base.module.scss` itself and unrelated `.class` names in
+SCSS do not count). `--apply` runs `generate-css`, and the names are remembered in `<out>/.cache/pruned.json` so a
+re-cut / `assets --project` does not reinstall them (`install --force` does). Dry run on lm26: 133 of 250 `lm26_*`
+images unused (partly built); on toty: a `${…}.png` reference keeps every image (reported, nothing deleted).
+
 ## Install updates
 
 `install` keeps a ledger (`<out>/.cache/installed.json`) of the images it wrote. After a re-cut it updates those in

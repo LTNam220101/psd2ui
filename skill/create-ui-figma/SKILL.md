@@ -57,6 +57,8 @@ a file by the harness (path in the error text): parse with a script, do not read
    - Screenshot each page and modal frame at `maxDimension 1920` into `design/<event>/figma/<frame-slug>.png` (the
      verify references) and `curl` them immediately.
 2. `REQUIREMENT.md` (create-requirement skill, it also reads Figma links) if it exists: routes, popups, interactions.
+   **The Figma frames win over the requirement**: anything the requirement lists that the frames do not show (extra
+   controls, filters, search, sections, copy) is dropped, not built; note the cut in the report and in `REQUIREMENT.md`.
 3. **All questions to the user once**: which frames to build, how mobile is delivered (see Mobile), the route plan,
    fonts that are not in the project.
 
@@ -137,6 +139,11 @@ Header/layout merge, routes, popup flags, feature workers loop (build → verify
 `tsc` + build, final report. The report adds: frames built, frames skipped and why, components created, tokens added,
 what could not be matched.
 
+**Before the final verify, prune the assets** the pages do not use (Figma assets were downloaded at once, including
+ones that became CSS or were never placed): `$P2U prune --project . --prefix <event prefix>` lists the
+`public/images/<prefix>*` files nothing in `src/` references (dynamic paths and the `Base.module.scss` import are
+respected); read the list, then add `--apply` (runs `generate-css`). Run it again after `implement-api`.
+
 ## Rules
 
 - **Native designs only**; PSD-import files → create-ui with the PSD.
@@ -148,3 +155,6 @@ what could not be matched.
 - **Large MCP results are parsed by script**, never pasted into the context; split `get_design_context` by child ids.
 - **Short-lived asset URLs**: download immediately; never store them in code.
 - All create-ui Rules (flow layout, `<img>`/background, scroll, CSS before images, `px2res`, Modal standard).
+- **Font size ≥ 20**: `@include px2res(font-size, N)` with N ≥ 20 only; a smaller Figma text size is raised to 20 and its
+  box adapted (ellipsis / wrap / wider), because on mobile the scaled stage would drop it below the minimum displayable
+  size (~8 px) and the browser falls back to the body size (24 px).

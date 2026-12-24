@@ -113,6 +113,10 @@ time; `design/api/verify/report.md`) and `tsc` + build. The report lists, per ro
 live, each action with its request, response and cache effect, TODOs left with the reason, schema/server mismatches
 found by the probe, open questions.
 
+**Then prune the images the API data replaced** (hardcoded rewards, avatars, icons that are now `item.image`):
+`$P2U prune --project . --out design/<event>` (PSD) or `--prefix <event prefix>` (Figma) lists the installed images
+nothing references any more; read it, then `--apply`, and re-run `verify` for the routes you touched.
+
 ## Rules
 
 - **Never invent an endpoint or field.** Schema first; nothing there → TODO stays, reported.

@@ -36,7 +36,7 @@ flowchart LR
   B --> C["3. psd2ui build ~1'"]
   C --> D["4. main: routes + header ~2'"]
   D --> E["5. feature workers in parallel: build → verify → fix ~8'"]
-  E --> F["6. verify --unit all + report ~2'"]
+  E --> F["6. prune unused assets, verify --unit all + report ~2'"]
 ```
 
 What keeps it there (measured on three runs of the same event: 81–91 min before these rules):
@@ -58,7 +58,8 @@ What keeps it there (measured on three runs of the same event: 81–91 min befor
 ## Step 0 — Requirement
 
 If `REQUIREMENT.md` (create-requirement skill) exists in the project root, read it. If not, run create-requirement
-**in parallel with Step 1** (it does not need the cut). Extract:
+**in parallel with Step 1** (it does not need the cut). **Precedence: design file > REQUIREMENT.md** (see Rules,
+"The design file wins"): the requirement tells you what the event does, the design tells you what is on screen. Extract:
 - **Site architecture** — a new standalone event replacing the previous one is mounted at `/` in `src/App.tsx` and the
   obsolete event pages/routes are removed — never an arbitrary subroute (e.g. NOT `/sinh-nhat`).
 - **Screens & states** — every screen/tab, its purpose, all UI states (normal, active, locked, claimed, empty, loading).
@@ -222,6 +223,11 @@ section, the rules below, and this loop:
    - **Layout**: keep the flow (flex / grid + `padding` / `margin` / `gap`); never convert it back to absolute
      coordinates, and do not add `position: absolute` except for real overlaps. A list rendered with `.map()` lays
      its items out with the container's `gap`, never with per-item coordinates.
+   - **Font size**: never below **20** — `@include px2res(font-size, 20)` is the smallest text size, every smaller
+     text (PSD 13–19 px: card names, chips, captions, table notes) is raised to 20 and its box fixed instead (wider
+     box, `text-overflow: ellipsis` / 2 lines, shorter label, bigger chip). On mobile webviews px2res scales the stage
+     down; a text that computes below 8 px is not displayed at that size and falls back to the body size (24 px),
+     which breaks the layout. Verify may then report these texts as `font-size` differences: that is explained.
    - **Images**: meaningful content (rewards, items, avatars, flags, icons that carry data) → `<img src alt>` with
      `object-fit: contain`; purely decorative visuals (backgrounds, frames, panels, ornaments) → CSS
      `background-image`. Data images from the API go in `<img>`.
@@ -261,11 +267,31 @@ active tab — explained once the route-driven active class matches. Other scree
 scales the whole stage, so every size **must** use `@include px2res(prop, N)` — never a raw `px`, `%`, `rem` or
 `vw/vh` size in event SCSS (that is the one thing that would break on another screen).
 
-## Step 6 — Final check and report (main agent)
+**Minimum font size (check before the report):** no text may be smaller than 20 px2res. Both greps must print
+nothing (the second one finds sizes written without the mixin):
 
 ```bash
-$P2U verify design/<event> --unit all --url http://localhost:5173 --project .   # ~1 min
+grep -rnE "px2res\(\s*font-size\s*,\s*([0-9]|1[0-9])(\.[0-9]+)?\s*[,)]" src --include=*.scss
+grep -rnE "font-size\s*:\s*[0-9.]+(px|rem|em|vw|vh)" src/pages src/components --include=*.scss
 ```
+
+## Step 6 — Prune unused assets, final check and report (main agent)
+
+`assets --project` installed every cut image; once the pages are built some are left over (pieces that became CSS
+boxes, art merged into a bigger image, states nobody renders). Delete them:
+
+```bash
+$P2U prune --project . --out design/<event>            # dry run: lists what nothing in src/ uses
+$P2U prune --project . --out design/<event> --apply    # deletes, drops their Base.module.scss classes (generate-css)
+$P2U verify design/<event> --unit all --url http://localhost:5173 --project .   # ~1 min, after the prune
+```
+
+Only images psd2ui installed (the install ledger) are candidates, never the project's own. Used = the file name appears in
+`src/`, `index.html` or `public/**/*.css|html`, a dynamic path (`/images/item_${id}.png`) can produce it, or its Base
+class is read through the `Base.module.scss` import. Read the dry-run list first: an image listed that a screen needs
+means a missing reference — fix the page, never `--apply` over it. A pruned image is not brought back by a re-cut /
+`assets --project`; `install --force` restores everything. Run it again after `implement-api` (images that API data
+replaced become unused).
 
 Read only `design/<event>/verify/summary.md`. Re-dispatch a worker for a route only if a row has unexplained
 problems. Run `tsc` + build. The final report lists: routes and what works, popups and how they open, explained
@@ -279,12 +305,23 @@ differences, open questions, anything guessed.
 - **Header always on top.** Persistent header `z-index: 500+`; child screen backgrounds `z-index: 1`.
 - **Continuous ribbons** are one horizontal scroll strip, not click-to-swap screens.
 - **Strict interaction fidelity.** Follow REQUIREMENT.md; never invent controls that are not in the design.
+- **The design file wins over REQUIREMENT.md.** The requirement is written before the design is final and usually
+  lists more than the design shows. When a requirement item (control, filter, search, prev/next, section, copy, state)
+  is absent from the design file (PSD / Figma frame), or drawn differently, build **what the design shows** and drop
+  the extra item — do not add it back "because the requirement says so". The requirement still decides everything the
+  design cannot show: routes, data sources, states, validations, error handling. After building, list the dropped /
+  changed requirement items in the final report and update `REQUIREMENT.md` so it matches the design (mark as
+  "design đã lược bỏ"). Code the user commented out of a built page is a deliberate cut from the design: delete it
+  (with its dead state / helpers / styles), do not restore it.
 - **Mount at `/` when replacing an event**, and retire the obsolete event code.
 - **Popups use the project's `<Modal>` and follow the Modal standard** (Step 3): title = `title` prop, ✕ = `.close`,
   buttons = Modal props, long content = `haveScroll`, tables = `<table>`, layout = flex/grid. Alerts through
   `src/lib/alert.ts` only for short messages. Never a new modal library, never a popup turned into a page, never a
   full-stage absolute wrapper (except a full-screen scene popup).
 - **CSS modules**, `@include px2res(prop, N)` for sizes, class selectors only, no inline layout styles.
+- **Font size ≥ 20**: `@include px2res(font-size, N)` with N ≥ 20 only (never 19.99, never below). The PSD's smaller
+  text is raised to 20 and the box is adapted (ellipsis / wrap / wider box), because on mobile the scaled stage
+  would put a smaller size under the minimum displayable size (~8 px) and the browser falls back to the body size.
 - **Flow layout**: padding / margin / flex / grid / gap; `position: absolute` only for elements that overlap another.
 - **Images**: content → `<img>` with `object-fit: contain`; decoration → CSS `background-image`.
 - **Scrollable sections scroll**: definite size + `overflow: auto` (or `haveScroll` in popups); unsure which sections
@@ -326,3 +363,4 @@ differences, open questions, anything guessed.
 | Reward / avatar / flag as a CSS background, or a panel frame as `<img>` | Content → `<img>` + `object-fit: contain`; decoration → background |
 | A history / rules / long list that does not scroll (cropped or overflowing) | `scroll` in mapping.json → fixed size + `overflow: auto`; ask when unsure |
 | A flat-colour / gradient panel, bar or border shipped as a PNG | CSS (`background` / `linear-gradient` / `border` / `border-radius` / `box-shadow`) |
+| Text smaller than 20 px2res (chips, card names, captions copied from the PSD) | `px2res(font-size, 20)` minimum; widen / ellipsize / wrap the box instead of shrinking the text |

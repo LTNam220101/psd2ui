@@ -13,6 +13,7 @@ The judgement steps (map, layout) are done by whoever runs the CLI:
   psd2ui layout  DIR [--check]                 Flexbox/Grid HTML/CSS per unit, verified against the PSD
   psd2ui react   DIR                           layout -> DIR/react/<Component>/{index.tsx,Style.module.scss}
   psd2ui install DIR --project PATH            copy assets -> public/images, components -> src/pages
+  psd2ui prune   --project PATH [--out DIR] [--prefix P] [--apply]   delete the installed images the UI does not use
   psd2ui verify  DIR --unit U|all --url URL    diff the running app against each unit (inputs from mapping.json)
   psd2ui verify  --ref PNG --url URL           diff any page against a reference
   psd2ui api     PROJECT [--design DIR] [--probe]   API wiring plan -> design/api/API_PLAN.md + api.json
@@ -30,7 +31,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import compare, extract, fonts, layout, llm, plan, popup, react, render
+from . import compare, extract, fonts, layout, llm, plan, popup, prune, react, render
 from . import draft as D
 from . import mapping as M
 from . import psd as P
@@ -421,7 +422,10 @@ def install_assets(out: Path, img_dir: Path, project: Path, force: bool) -> list
     ledger_f = out / ".cache" / "installed.json"
     ledger_all = json.loads(ledger_f.read_text(encoding="utf-8")) if ledger_f.exists() else {}
     ledger: dict[str, str] = ledger_all.get(str(project.resolve()), {})
-    current = {f.name: f for f in sorted((out / "assets").glob("*")) if f.is_file()}
+    pruned = set() if force else prune.load_pruned(out, project)  # deleted by `prune`: a re-cut does not bring them back
+    current = {f.name: f for f in sorted((out / "assets").glob("*")) if f.is_file() and f.name not in pruned}
+    if force and prune.pruned_file(out).exists():
+        prune.save_pruned(out, project, set())
     skipped, added, updated = [], 0, 0
     for name, f in current.items():
         dest = img_dir / name
@@ -465,6 +469,36 @@ def install_assets(out: Path, img_dir: Path, project: Path, force: bool) -> list
     ledger_f.write_text(json.dumps(ledger_all, indent=1, sort_keys=True), encoding="utf-8")
     log(f"assets -> {img_dir}: {added} added, {updated} updated" + (f", {len(skipped)} kept" if skipped else ""))
     return skipped
+
+
+def cmd_prune(a) -> None:
+    """Dry run by default: list the installed images nothing in the project uses. --apply deletes them (and the
+    Base.module.scss classes of the ones that had one), remembered so a re-cut / re-install does not bring them back."""
+    project = Path(a.project).expanduser()
+    out = Path(a.out) if a.out else None
+    if out is None and not a.prefix:
+        sys.exit("prune needs --out DIR (images installed by psd2ui) and/or --prefix P (e.g. Figma assets)")
+    cand = prune.candidates(project, out, a.prefix)
+    unused, notes = prune.find_unused(project, cand)
+    for n in notes:
+        log(f"prune: {n}")
+    log(f"prune: {len(unused)} of {len(cand)} installed image(s) unused" + ("" if a.apply else " (dry run, --apply deletes)"))
+    for n in unused:
+        log(f"  {n}")
+    if not a.apply or not unused:
+        return
+    for n in unused:
+        (project / "public" / "images" / n).unlink()
+    if out is not None:
+        lf = out / ".cache" / "installed.json"
+        if lf.exists():
+            led = json.loads(lf.read_text(encoding="utf-8"))
+            for n in unused:
+                led.get(str(project.resolve()), {}).pop(n, None)
+            lf.write_text(json.dumps(led, indent=1, sort_keys=True), encoding="utf-8")
+        prune.save_pruned(out, project, prune.load_pruned(out, project) | set(unused))
+    generate_css(project)
+    log(f"prune: deleted {len(unused)} image(s); verify again (`verify --unit all`) before reporting")
 
 
 def cmd_install(a) -> None:
@@ -765,6 +799,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("out")
     p.add_argument("--project", required=True)
     p.add_argument("--force", action="store_true")
+    p = sub.add_parser("prune", help="delete installed images that nothing in the project uses")
+    p.add_argument("--project", required=True)
+    p.add_argument("--out", help="design dir: the images psd2ui installed from it (install ledger)")
+    p.add_argument("--prefix", help="also every public/images file starting with this prefix (Figma assets)")
+    p.add_argument("--apply", action="store_true", help="delete (default: list only)")
     p = sub.add_parser("verify", help="diff the app (or any page) against the PSD reference")
     p.add_argument("design", nargs="?", metavar="DIR",
                    help="design dir (design/<event>) with --unit: --ref/--manifest/--out, route, popup element and "
@@ -845,6 +884,8 @@ def main(argv: list[str] | None = None) -> None:
             cmd_build(a)
         elif a.cmd == "install":
             cmd_install(a)
+        elif a.cmd == "prune":
+            cmd_prune(a)
         elif a.cmd == "verify":
             if not a.url and not a.shot:
                 sys.exit("verify needs --url or --shot")
