@@ -25,6 +25,8 @@ The two judgement steps (**map**, **layout**) are done by whoever runs the CLI:
 
 ## Setup
 
+New machine (CLI + skills + agent): see [INSTALL.md](INSTALL.md).
+
 macOS, [uv](https://docs.astral.sh/uv/), Google Chrome, Adobe Photoshop (for pixel-exact renders).
 
 ```bash
