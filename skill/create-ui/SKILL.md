@@ -293,6 +293,18 @@ means a missing reference — fix the page, never `--apply` over it. A pruned im
 `assets --project`; `install --force` restores everything. Run it again after `implement-api` (images that API data
 replaced become unused).
 
+**Keep `design/` in the repo, but git-ignore what is regenerated**: `mapping.json`, `popups.json`, the manifests /
+`reference.png` per unit and the install ledger (`.cache/`) are needed to re-cut or re-verify; `verify/` (reports,
+diff images, ~24 MB on a 19-unit event) and each unit's `layout/` (drafts) are rebuilt by `verify` / `layout`. Add to
+the project's `.gitignore` (once):
+
+```
+design/*/verify/
+design/*/*/layout/
+```
+
+If those paths were already committed: `git rm -r --cached design/*/verify design/*/*/layout`.
+
 Read only `design/<event>/verify/summary.md`. Re-dispatch a worker for a route only if a row has unexplained
 problems. Run `tsc` + build. The final report lists: routes and what works, popups and how they open, explained
 differences, open questions, anything guessed.
