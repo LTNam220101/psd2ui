@@ -1,6 +1,6 @@
 # Cài psd2ui và skill trên máy mới
 
-Skill gọi CLI qua đường dẫn cố định `~/Desktop/DEF`, nên clone đúng chỗ đó.
+Clone ở đâu cũng được. Skill gọi lệnh `psd2ui` trên PATH, không phụ thuộc đường dẫn clone.
 
 ## 1. Yêu cầu
 
@@ -13,24 +13,25 @@ Skill gọi CLI qua đường dẫn cố định `~/Desktop/DEF`, nên clone đ�
 ## 2. Cài psd2ui
 
 ```bash
-git clone git@git.ved.vn:thainam.luong/auto-ui.git ~/Desktop/DEF     # hoặc https://github.com/LTNam220101/psd2ui.git
-cd ~/Desktop/DEF && uv sync
-uv run --project ~/Desktop/DEF psd2ui --help                           # kiểm tra
+git clone git@git.ved.vn:thainam.luong/auto-ui.git ~/src/psd2ui     # hoặc https://github.com/LTNam220101/psd2ui.git
+cd ~/src/psd2ui
+uv tool install --editable .      # lệnh `psd2ui` có trên PATH (~/.local/bin; chưa có thì `uv tool update-shell`)
+psd2ui --help                     # kiểm tra, chạy ở thư mục bất kỳ
 ```
 
-Lần render đầu tiên macOS hỏi quyền cho terminal điều khiển Photoshop: chọn Allow
-(System Settings › Privacy & Security › Automation).
+`--editable` để `git pull` là CLI cập nhật theo. Lần render đầu tiên macOS hỏi quyền cho terminal điều khiển Photoshop:
+chọn Allow (System Settings › Privacy & Security › Automation).
 
 ## 3. Cài skill
 
-Dùng symlink để `git pull` là skill cập nhật theo.
+Chạy trong thư mục clone. Dùng symlink để `git pull` là skill cập nhật theo.
 
 ```bash
 mkdir -p ~/.claude/skills ~/.omp/agent/agents
 for s in create-ui create-ui-figma implement-api; do
-  ln -sfn ~/Desktop/DEF/skill/$s ~/.claude/skills/$s
+  ln -sfn "$PWD/skill/$s" ~/.claude/skills/$s
 done
-ln -sf ~/Desktop/DEF/skill/omp-agents/ui-worker.md ~/.omp/agent/agents/ui-worker.md
+ln -sf "$PWD/skill/omp-agents/ui-worker.md" ~/.omp/agent/agents/ui-worker.md
 ```
 
 Dùng Claude Code mà không dùng omp: copy `ui-worker.md` vào `~/.claude/agents/` (tạo thư mục nếu chưa có) và sửa dòng `model:` cho đúng tên model Sonnet của Claude Code.
@@ -44,7 +45,7 @@ Thêm Figma MCP: `claude mcp add --transport http figma https://mcp.figma.com/mc
 ## 5. Kiểm tra nhanh
 
 ```bash
-cd ~/Desktop/DEF && uv run --group dev pytest -q      # 127 test, vài giây
+uv run --group dev pytest -q      # trong thư mục clone, 127 test, vài giây
 ```
 
 Rồi trong project của event, mở agent và nói: "dùng create-ui với file `<đường dẫn>.psd`". Skill tự chạy các bước còn lại.
@@ -52,7 +53,7 @@ Rồi trong project của event, mở agent và nói: "dùng create-ui với fil
 ## Cập nhật
 
 ```bash
-cd ~/Desktop/DEF && git pull && uv sync
+git pull        # trong thư mục clone; đổi dependency trong pyproject.toml thì chạy thêm `uv tool install --editable . --force`
 ```
 
 ## API mode (không bắt buộc)

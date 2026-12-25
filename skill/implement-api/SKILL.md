@@ -12,16 +12,12 @@ description: >-
 
 ## Overview
 
-The deterministic part is done by the `psd2ui` CLI (`~/Desktop/DEF`, README "API"): it reads the schema (request
+The deterministic part is done by the `psd2ui` CLI (on PATH, README "API"): it reads the schema (request
 and response of every endpoint), the project's client stack, the queries already issued app-wide, every TODO marker,
 and computes for each action which cached queries its response updates and which must be refetched. It writes one
 `API_PLAN.md` organised per route. Agents only make the judgement calls (which TODO is which field, what the
 requirement says an action changes) and write the code. **Never invent an endpoint or a field**: if the schema has
 nothing for a TODO, it stays a TODO and goes in the report.
-
-```bash
-P2U="uv run --project $HOME/Desktop/DEF psd2ui"
-```
 
 Inputs (ask once, at the start, for whatever is missing): `REQUIREMENT.md`, the UI built by create-ui, the dev host
 and a **session cookie** of a test account (export it as `PSD2UI_COOKIE` for this session — never write it to a file,
@@ -38,7 +34,7 @@ user in one message.
 2. Plan:
 
 ```bash
-PSD2UI_COOKIE='…' $P2U api . --design design/<event> --probe
+PSD2UI_COOKIE='…' psd2ui api . --design design/<event> --probe
 ```
 
 `design/api/API_PLAN.md` (+ `api.json`, `samples/`), ~2 s: per route, the TODOs with their best endpoint fields,
@@ -98,7 +94,7 @@ Step 2, the requirement section, your decisions from Step 1, the rules below, an
 5. `npx tsc --noEmit` (no new errors), then:
 
 ```bash
-PSD2UI_COOKIE='…' $P2U verify-api . --url http://localhost:5173 --routes <route> --actions design/api/actions
+PSD2UI_COOKIE='…' psd2ui verify-api . --url http://localhost:5173 --routes <route> --actions design/api/actions
 ```
 
    Fix every failing row (4xx/5xx, request/response not matching the schema, unknown endpoints, calls outside the base
@@ -108,13 +104,13 @@ PSD2UI_COOKIE='…' $P2U verify-api . --url http://localhost:5173 --routes <rout
 
 ## Step 4 — Final check (main agent)
 
-`PSD2UI_COOKIE='…' $P2U verify-api . --url http://localhost:5173 --actions design/api/actions` (every route, 4 at a
+`PSD2UI_COOKIE='…' psd2ui verify-api . --url http://localhost:5173 --actions design/api/actions` (every route, 4 at a
 time; `design/api/verify/report.md`) and `tsc` + build. The report lists, per route: what is
 live, each action with its request, response and cache effect, TODOs left with the reason, schema/server mismatches
 found by the probe, open questions.
 
 **Then prune the images the API data replaced** (hardcoded rewards, avatars, icons that are now `item.image`):
-`$P2U prune --project . --out design/<event>` (PSD) or `--prefix <event prefix>` (Figma) lists the installed images
+`psd2ui prune --project . --out design/<event>` (PSD) or `--prefix <event prefix>` (Figma) lists the installed images
 nothing references any more; read it, then `--apply`, and re-run `verify` for the routes you touched.
 
 ## Rules

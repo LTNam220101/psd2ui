@@ -30,8 +30,9 @@ New machine (CLI + skills + agent): see [INSTALL.md](INSTALL.md).
 macOS, [uv](https://docs.astral.sh/uv/), Google Chrome, Adobe Photoshop (for pixel-exact renders).
 
 ```bash
-cd ~/Desktop/DEF && uv sync            # once
-uv run --project ~/Desktop/DEF psd2ui --help   # from any directory
+uv tool install --editable .    # once, from the clone: `psd2ui` on PATH
+psd2ui --help                   # from any directory
+uv sync                         # only to develop / run the tests
 ```
 
 On the first Photoshop render macOS asks whether the terminal may control Photoshop: allow it

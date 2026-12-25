@@ -113,7 +113,7 @@ Per desktop frame / modal frame (mobile frames in Step 3b):
 4. **Verify**: dev server running, then
 
 ```bash
-$P2U verify --ref design/<event>/figma/<frame>.png --url http://localhost:5173/<route> --out design/<event>/verify/<frame>
+psd2ui verify --ref design/<event>/figma/<frame>.png --url http://localhost:5173/<route> --out design/<event>/verify/<frame>
 ```
 
    No `DIR` and no `--route` (a positional DIR forces PSD unit mode: "needs --unit"); the route goes in `--url`.
@@ -140,7 +140,7 @@ Header/layout merge, routes, popup flags, feature workers loop (build → verify
 what could not be matched.
 
 **Before the final verify, prune the assets** the pages do not use (Figma assets were downloaded at once, including
-ones that became CSS or were never placed): `$P2U prune --project . --prefix <event prefix>` lists the
+ones that became CSS or were never placed): `psd2ui prune --project . --prefix <event prefix>` lists the
 `public/images/<prefix>*` files nothing in `src/` references (dynamic paths and the `Base.module.scss` import are
 respected); read the list, then add `--apply` (runs `generate-css`). Run it again after `implement-api`.
 

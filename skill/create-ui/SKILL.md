@@ -12,7 +12,7 @@ description: >-
 
 ## Overview
 
-PSD → UI is automated by the `psd2ui` CLI (`~/Desktop/DEF`, see its README). It exports every asset with Photoshop's
+PSD → UI is automated by the `psd2ui` CLI (installed on PATH, see INSTALL.md of its repo). It exports every asset with Photoshop's
 own renderer, reads exact coordinates and text styles from the PSD layer tree, prefills the requirement mapping,
 **generates every page already matching the PSD** (exact boxes, text placed with the real font metrics — checked
 before you see it) and installs it as React + SCSS (px2res). Agents only do what needs judgement: the mapping, the
@@ -22,11 +22,7 @@ pass `--model` unless the user asks for an unattended API run.
 Never eyeball measurements from a screenshot or a PNG export: every number comes from the generated pages /
 `manifest.json`, and "done" means the verify report is clean. Always hardcoded text, no API calls.
 
-Run the CLI from the project root:
-
-```bash
-P2U="uv run --project $HOME/Desktop/DEF psd2ui"
-```
+Run `psd2ui` from the project root. Command not found → install it first (INSTALL.md of the psd2ui repo).
 
 ## Time budget — target ~20 min for a full event
 
@@ -74,8 +70,8 @@ If `REQUIREMENT.md` (create-requirement skill) exists in the project root, read 
 ## Step 1 — Extract and export
 
 ```bash
-$P2U extract <design.psd> --out design/<event>
-$P2U assets  <design.psd> --out design/<event> --prefix <event>_ --project .
+psd2ui extract <design.psd> --out design/<event>
+psd2ui assets  <design.psd> --out design/<event> --prefix <event>_ --project .
 ```
 
 `--project .` installs the cut images into `public/images` and runs the project's `generate-css` right away, so
@@ -94,7 +90,7 @@ $P2U assets  <design.psd> --out design/<event> --prefix <event>_ --project .
 ## Step 2 — Map (one worker) and the one re-cut
 
 ```bash
-$P2U map design/<event>            # MAPPING_TASK.md + a prefilled mapping.json (first run only)
+psd2ui map design/<event>            # MAPPING_TASK.md + a prefilled mapping.json (first run only)
 ```
 
 The prefill guesses component names, roles, the header per page unit, lists, dynamic-looking texts, `split`
@@ -136,7 +132,7 @@ message.
 ## Step 3 — Build everything in one command
 
 ```bash
-$P2U build design/<event> --project .
+psd2ui build design/<event> --project .
 ```
 
 Drafts every page unit in **flow layout** — flex columns / rows with `padding`, `margin` and `gap` from the PSD
@@ -253,7 +249,7 @@ section, the rules below, and this loop:
 4. `npx tsc --noEmit`, then **verify its own units** as soon as they build:
 
 ```bash
-$P2U verify design/<event> --unit <unit> --url http://localhost:5173 --project .
+psd2ui verify design/<event> --unit <unit> --url http://localhost:5173 --project .
 ```
 
 5. Fix what the report lists (edit the rule, never rewrite files) and re-verify until clean. Report: files changed,
@@ -281,9 +277,9 @@ grep -rnE "font-size\s*:\s*[0-9.]+(px|rem|em|vw|vh)" src/pages src/components --
 boxes, art merged into a bigger image, states nobody renders). Delete them:
 
 ```bash
-$P2U prune --project . --out design/<event>            # dry run: lists what nothing in src/ uses
-$P2U prune --project . --out design/<event> --apply    # deletes, drops their Base.module.scss classes (generate-css)
-$P2U verify design/<event> --unit all --url http://localhost:5173 --project .   # ~1 min, after the prune
+psd2ui prune --project . --out design/<event>            # dry run: lists what nothing in src/ uses
+psd2ui prune --project . --out design/<event> --apply    # deletes, drops their Base.module.scss classes (generate-css)
+psd2ui verify design/<event> --unit all --url http://localhost:5173 --project .   # ~1 min, after the prune
 ```
 
 Only images psd2ui installed (the install ledger) are candidates, never the project's own. Used = the file name appears in
